@@ -14,11 +14,16 @@ _RELEASE_NO_SYMBOLS = "xbox360//platforms:mode[release-no-symbols]"
 # the Rust release ships them optimized.
 XBOX360_OPT_LEVEL = "z"
 
+def xbox360_opt_level():
+    """The level a project asks for in its `.buckconfig`, as
+    `[xbox360] opt_level`, for a title that has the console to itself."""
+    return read_root_config("xbox360", "opt_level", XBOX360_OPT_LEVEL)
+
 def xbox360_rustc_flags():
     """rustc flags of console crates."""
     return ["-Ccodegen-units=1"] + select({
-        _RELEASE: ["-Copt-level=" + XBOX360_OPT_LEVEL, "-Cdebuginfo=full"],
-        _RELEASE_NO_SYMBOLS: ["-Copt-level=" + XBOX360_OPT_LEVEL, "-Cdebuginfo=none"],
+        _RELEASE: ["-Copt-level=" + xbox360_opt_level(), "-Cdebuginfo=full"],
+        _RELEASE_NO_SYMBOLS: ["-Copt-level=" + xbox360_opt_level(), "-Cdebuginfo=none"],
         "DEFAULT": ["-Copt-level=0", "-Cdebuginfo=full"],
     })
 

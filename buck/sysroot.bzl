@@ -4,7 +4,7 @@ load("@prelude//decls:toolchains_common.bzl", "toolchains_common")
 load("@prelude//python_bootstrap:python_bootstrap.bzl", "PythonBootstrapToolchainInfo")
 load("@prelude//rust:cargo_buildscript.bzl", "buildscript_run")
 load("@prelude//rust/buildscript:buildscript_platform.bzl", "transition_alias")
-load("//buck:flags.bzl", "XBOX360_OPT_LEVEL", "XBOX360_SYSROOT_DEBUGINFO")
+load("//buck:flags.bzl", "XBOX360_SYSROOT_DEBUGINFO", "xbox360_opt_level")
 load("//sysroot:crates.bzl", "SYSROOT_CRATES")
 
 # Every standard library crate is compiled like `cargo -Zbuild-std` does.
@@ -12,8 +12,6 @@ load("//sysroot:crates.bzl", "SYSROOT_CRATES")
 _RUSTC_FLAGS = [
     "-Zforce-unstable-if-unmarked",
     "--cap-lints=allow",
-    # Optimized in every build mode, as in the Rust release.
-    "-Copt-level=" + XBOX360_OPT_LEVEL,
 ]
 
 def _sysroot_debug_info():
@@ -110,7 +108,8 @@ def sysroot_crates(library_source: str):
             prefix = "library/"
             manifest_dir = "{}[{}]".format(library_source, _package_dir(crate))
 
-        rustc_flags = list(_RUSTC_FLAGS)
+        # Optimized in every build mode, as in the Rust release.
+        rustc_flags = _RUSTC_FLAGS + ["-Copt-level=" + xbox360_opt_level()]
         env = {}
         if crate["build_script"]:
             native.rust_binary(
@@ -126,7 +125,7 @@ def sysroot_crates(library_source: str):
                 name = name + "-build-script-run",
                 buildscript_rule = ":{}-build-script-build".format(name),
                 # The prelude sets OPT_LEVEL only for numeric levels.
-                env = {"OPT_LEVEL": XBOX360_OPT_LEVEL},
+                env = {"OPT_LEVEL": xbox360_opt_level()},
                 features = crate["features"],
                 manifest_dir = manifest_dir,
                 package_name = crate["name"],
