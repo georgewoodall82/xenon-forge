@@ -26,6 +26,8 @@ pub use self::console::ShaderEpoch;
 #[cfg(target_os = "xbox360")]
 pub use self::console::ShaderOwner;
 #[cfg(target_os = "xbox360")]
+pub use self::console::SystemPicture;
+#[cfg(target_os = "xbox360")]
 pub use self::console::Takeover;
 pub use self::error::BufferKind;
 pub use self::error::DisplayError;
@@ -131,12 +133,16 @@ mod console {
     use xbox360_sys::xboxkrnl::VdInitializeEngines;
     use xbox360_sys::xboxkrnl::MemoryRegion;
     use xbox360_sys::xboxkrnl::MmFreePhysicalMemory;
+    use xbox360_sys::xboxkrnl::MmGetPhysicalAddress;
+    use xbox360_sys::xboxkrnl::MmQueryAddressProtect;
+    use xbox360_sys::xboxkrnl::PageProtection;
     use xbox360_sys::xboxkrnl::VdPersistDisplay;
     use xbox360_sys::xboxkrnl::VdSetDisplayMode;
     use xbox360_sys::xboxkrnl::VdInitializeScalerCommandBuffer;
     use xbox360_sys::xboxkrnl::VdRetrainEDRAM;
     use xbox360_sys::xboxkrnl::VdRetrainEDRAMWorker;
     use xbox360_sys::xboxkrnl::KeDelayExecutionThread;
+    use xbox360_sys::xboxkrnl::KeFlushCacheRange;
     use xbox360_sys::xboxkrnl::ProcessorMode;
     use xbox360_sys::xboxkrnl::VdShutdownEngines;
     use xbox360_sys::xboxkrnl::VdSwap;
@@ -175,10 +181,11 @@ mod console {
     const SCANOUT_FORMAT_1930: u16 = 0x1930;
     /// `SCANOUT_CONTROL` bits 8-10: 0 selects 8:8:8:8, 1 2:10:10:10.
     const SCANOUT_CONTROL_KEEP: u32 = 0xffff_f8ff;
+    const SCANOUT_CONTROL_2_10_10_10: u32 = 1 << 8;
 
     /// Dwords that `VdSwap` writes.
     const SWAP_DWORDS: u32 = 64;
-    /// Scanout register writes ahead of the swap.
+    /// Scanout register writes behind the swap.
     const FLIP_DWORDS: u32 = 2 + 4 + 2;
 
     /// The flags D3D gives `VdSetDisplayMode` for an 8:8:8:8 front buffer in
@@ -234,6 +241,43 @@ mod console {
 
     /// Source of [`ShaderOwner`] values.
     static NEXT_OWNER: AtomicU32 = AtomicU32::new(0);
+
+    /// What the last flip showed in place of its frame, while the system
+    /// draws one of its menus: the frame with the menu on it, in a buffer of
+    /// the system's own.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SystemPicture {
+        /// Physical address of the buffer.
+        pub address: u32,
+        /// Its address for the processor.
+        pub base: u32,
+        /// Whether the processor may write to it.
+        pub writable: bool,
+        /// Its texel format, as a fetch constant has it.
+        pub format: u32,
+        pub width: u32,
+        pub height: u32,
+        /// The system also gave scaler settings of its own. They are not
+        /// read: see [`Display::set_system_scalers`].
+        pub own_scaling: bool,
+    }
+
+    impl SystemPicture {
+        /// Its length in words: rows are whole tiles wide.
+        fn words(self) -> u32 {
+            self.width.next_multiple_of(TILE_EDGE) * self.height
+        }
+    }
+
+    /// Pixels of a system picture that are marked to see it drawn again.
+    const PICTURE_MARKS: u32 = 256;
+
+    /// Flips to keep the title's own frame on screen while waiting to see a
+    /// newly handed over picture drawn.
+    const PICTURE_HOLD: u32 = 12;
+
+    /// The texel format of a 2:10:10:10 front buffer.
+    const FORMAT_2_10_10_10: u32 = 7;
 
     /// Identifies a period in which the shader programs a renderer loaded
     /// stay loaded. A new one starts when the engines are taken, when a flip
@@ -371,6 +415,15 @@ mod console {
         scaler: Option<&'static Scaler>,
         /// What happened then.
         takeover: Option<Takeover>,
+        /// What the last flip showed in place of its frame.
+        system: Option<SystemPicture>,
+        /// Flips left that keep the title's frame on screen instead of a
+        /// system picture that has not been seen drawn.
+        hold: u32,
+        /// Scalers for the system's pictures, which have sizes of their own.
+        system_scalers: &'static [&'static Scaler],
+        /// The front buffer size the scaler is set for.
+        scaled: u32,
     }
 
     /// What taking over the screen reported.
@@ -421,7 +474,7 @@ mod console {
                     return Err(error);
                 }
             };
-            let mut display = Self { ring, buffers, back: 0, pitch_tiles, window, pending: None, shader_epoch: ShaderEpoch::next(), shader_owner: None, first_flip: true, scaler, takeover: None };
+            let mut display = Self { ring, buffers, back: 0, pitch_tiles, window, pending: None, shader_epoch: ShaderEpoch::next(), shader_owner: None, first_flip: true, scaler, takeover: None, system: None, hold: 0, system_scalers: &[], scaled: scaler.map_or(0, |scaler| scaler.front_buffer_size) };
             display.retrain_edram(Retraining::AtInit);
             Ok(display)
         }
@@ -639,7 +692,109 @@ mod console {
             }
         }
 
-        /// Point the scanout at `address` and issue `VdSwap`.
+        /// The scalers to use while the system shows a picture of its own, one
+        /// for each size it may have. Without one for its size the picture is
+        /// read as if it had the frames' size.
+        pub fn set_system_scalers(&mut self, scalers: &'static [&'static Scaler]) {
+            self.system_scalers = scalers;
+        }
+
+        /// The system's picture has been seen drawn, so it can be shown.
+        pub fn trust_system_picture(&mut self) {
+            self.hold = 0;
+        }
+
+        /// Set the scaler for the size of what is now shown, if it is not.
+        fn rescale(&mut self, address: GpuAddress, shown: Option<SystemPicture>) {
+            let Some(own) = self.scaler else {
+                return;
+            };
+            let size = shown.map_or(own.front_buffer_size, |picture| picture.width << 16 | picture.height);
+            if size == self.scaled {
+                return;
+            }
+            let mut known = core::iter::once(own).chain(self.system_scalers.iter().copied());
+            if let Some(scaler) = known.find(|scaler| scaler.front_buffer_size == size) {
+                self.set_up_scaler(scaler, address);
+                self.scaled = size;
+            }
+        }
+
+        /// Make the other front buffer the back buffer, so that drawing
+        /// leaves the finished frame alone. Call again to turn back before
+        /// presenting.
+        pub fn turn_buffers(&mut self) {
+            self.wait_for_flip();
+            self.back ^= 1;
+        }
+
+        /// How many of the pixels sampled from the system's picture are
+        /// black, and how many were sampled.
+        pub fn black_in_system_picture(&mut self) -> (u32, u32) {
+            let Some(picture) = self.system.filter(|picture| picture.writable) else {
+                return (0, 0);
+            };
+            // SAFETY: the buffer the system handed over to be shown.
+            unsafe { KeFlushCacheRange(picture.base, picture.words() * 4) };
+            let black = (0..PICTURE_MARKS)
+                .map(|at| picture.base + at * (picture.words() / PICTURE_MARKS) * 4)
+                // SAFETY: inside that buffer.
+                .map(|word| unsafe { (word as *const u32).read_volatile() })
+                // Whichever end the alpha is at.
+                .filter(|&pixel| pixel & 0x00ff_ffff == 0 || pixel & 0xffff_ff00 == 0)
+                .count() as u32;
+            (black, PICTURE_MARKS)
+        }
+
+        /// Mark pixels of the system's picture, to tell after the next flip
+        /// whether the system drew it again. False when there is none.
+        pub fn mark_system_picture(&mut self) -> bool {
+            let Some(picture) = self.system.filter(|picture| picture.writable) else {
+                return false;
+            };
+            self.wait_for_flip();
+            for at in 0..PICTURE_MARKS {
+                let word = picture.base + at * (picture.words() / PICTURE_MARKS) * 4;
+                // SAFETY: inside the buffer the system handed over to be shown.
+                unsafe { (word as *mut u32).write_volatile(BUFFER_MARK) };
+            }
+            // SAFETY: the same buffer.
+            unsafe { KeFlushCacheRange(picture.base, picture.words() * 4) };
+            true
+        }
+
+        /// How many of the marks the system's picture still has, once the
+        /// graphics chip has finished what was sent to it.
+        pub fn marks_in_system_picture(&mut self) -> u32 {
+            let Some(picture) = self.system else {
+                return 0;
+            };
+            self.wait_for_flip();
+            self.ring.wait_for_pipeline();
+            self.ring.kick();
+            let mut spins = 0;
+            let mut polls = 0;
+            while !self.ring.pipeline_drained() && polls < FLIP_POLL_LIMIT {
+                relax(&mut spins);
+                polls += 1;
+            }
+            // SAFETY: the buffer the system handed over to be shown.
+            unsafe { KeFlushCacheRange(picture.base, picture.words() * 4) };
+            (0..PICTURE_MARKS)
+                .map(|at| picture.base + at * (picture.words() / PICTURE_MARKS) * 4)
+                // SAFETY: inside that buffer.
+                .filter(|&word| unsafe { (word as *const u32).read_volatile() } == BUFFER_MARK)
+                .count() as u32
+        }
+
+        /// What the last flip showed in place of its frame, if the system
+        /// asked for something else.
+        pub fn system_picture(&self) -> Option<SystemPicture> {
+            self.system
+        }
+
+        /// Issue `VdSwap` and point the scanout at `address`, or at the
+        /// system's picture when it hands one back.
         fn submit_flip(&mut self, address: GpuAddress, fetch_constant: &[u32; 6]) {
             let mut system_buffer = SystemCommandBuffer::new();
             let mut identifier = 0;
@@ -647,20 +802,13 @@ mod console {
             unsafe { VdGetSystemCommandBuffer(&mut system_buffer, &mut identifier) };
 
             let identifier_address = self.ring.identifier_address();
-            let words = self.ring.reserve(FLIP_DWORDS + SWAP_DWORDS);
-            words[0] = type0(SCANOUT_ADDRESS, 1);
-            words[1] = address.0;
-            words[2] = type3(OPCODE_REGISTER_READ_MODIFY_WRITE, 3);
-            words[3] = u32::from(SCANOUT_CONTROL);
-            words[4] = SCANOUT_CONTROL_KEEP;
-            words[5] = 0;
-            words[6] = type0(SCANOUT_FORMAT_1930, 1);
-            words[7] = 0;
-            let swap = &mut words[FLIP_DWORDS as usize..];
+            let words = self.ring.reserve(SWAP_DWORDS + FLIP_DWORDS);
+            let (swap, flip) = words.split_at_mut(SWAP_DWORDS as usize);
             // The console's library fills these in before the call and Xenia
-            // reads them; the kernel overwrites them only when the system
-            // command buffer carries optional state.
-            let mut outputs = fetch::swap_arguments(fetch_constant);
+            // reads them; the kernel overwrites them when the system command
+            // buffer carries state of its own.
+            let arguments = fetch::swap_arguments(fetch_constant);
+            let mut outputs = arguments;
             let [out0, out1, out2, out3, out4] = &mut outputs;
             // SAFETY: `swap` has the 64 dwords VdSwap writes; the identifier
             // address is the writeback dword the ring registered.
@@ -678,10 +826,54 @@ mod console {
                     out4,
                 )
             };
+            // As D3D: the outputs count only with system state, and in the
+            // color space that was asked for.
+            let [base, format, color_space, width, height] = outputs;
+            let replaced = system_buffer.state != 0 && color_space == arguments[2] && base != arguments[0];
+            let had_picture = self.system.is_some();
+            self.system = replaced.then(|| SystemPicture {
+                // SAFETY: translating an address reads no memory through it.
+                address: unsafe { MmGetPhysicalAddress(base) },
+                base,
+                // SAFETY: a query, which reads no memory through the address.
+                writable: unsafe { MmQueryAddressProtect(base) }.contains(PageProtection::READWRITE),
+                format,
+                width,
+                height,
+                own_scaling: system_buffer.has_scaling(),
+            });
+            // A picture handed over anew still holds what it last held, an
+            // old menu among it, until the system's draw into it lands.
+            if !had_picture {
+                self.hold = match self.system {
+                    Some(picture) if picture.writable => PICTURE_HOLD,
+                    _ => 0,
+                };
+            }
+            let shown = self.system.filter(|_| self.hold == 0);
+            self.hold = self.hold.saturating_sub(1);
+            let (address, format) = match shown {
+                Some(picture) => (GpuAddress(picture.address), picture.format),
+                None => (address, arguments[1]),
+            };
+            // After the swap's own commands, which draw the system's picture.
+            let deep = format == FORMAT_2_10_10_10;
+            flip[0] = type0(SCANOUT_ADDRESS, 1);
+            flip[1] = address.0;
+            flip[2] = type3(OPCODE_REGISTER_READ_MODIFY_WRITE, 3);
+            flip[3] = u32::from(SCANOUT_CONTROL);
+            flip[4] = SCANOUT_CONTROL_KEEP;
+            flip[5] = if deep { SCANOUT_CONTROL_2_10_10_10 } else { 0 };
+            flip[6] = type0(SCANOUT_FORMAT_1930, 1);
+            flip[7] = if deep { 3 } else { 0 };
             if system_buffer.address != 0 {
                 self.shader_epoch = ShaderEpoch::next();
             }
             self.ring.commit(FLIP_DWORDS + SWAP_DWORDS);
+            // The first flip sets the scaler when it takes the screen over.
+            if !self.first_flip {
+                self.rescale(address, shown);
+            }
             self.ring.kick();
             self.retrain_edram(Retraining::AfterSwap);
             self.pending = Some(Flip { identifier: SwapIdentifier(identifier), address });

@@ -69,6 +69,12 @@ impl SystemCommandBuffer {
             _reserved_00c: [0; 0x22],
         }
     }
+
+    /// Whether the system gave scaler settings with its state: the word at
+    /// 0x1C, which D3D tests before it reads them from 0x20.
+    pub const fn has_scaling(&self) -> bool {
+        self._reserved_00c[4] != 0
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<SystemCommandBuffer>() == 0x94);
