@@ -301,6 +301,13 @@ import!(
 );
 
 import!(
+    /// Starts the executable `image` inside the content package at `mount`,
+    /// as the dashboard starts an installed game. Returns an error code; on
+    /// success the running title ends.
+    pub XamContentLaunchImageFromFileInternal(mount: *const u8, image: *const u8) -> u32
+);
+
+import!(
     /// Stores the title XNADDR.
     pub NetDll_XNetGetTitleXnAddr(caller: XnCaller, address: *mut u8) -> XnAddrStatus
 );
@@ -1595,4 +1602,37 @@ import!(
         size: *mut u32,
         overlapped: *mut Overlapped,
     ) -> Win32ErrorCode
+);
+
+import!(
+    /// Starts the avatar system. `functions` points at five callbacks of the
+    /// console ABI that lay out textures (tile a level, untile a level,
+    /// describe a level, size a mip chain, find a mip level), and `buffer`
+    /// is work memory the system keeps until [`XamAvatarShutdown`]. The
+    /// dashboard passes version 4, coordinate system 1, processor 5 and a
+    /// 3 MiB buffer.
+    pub XamAvatarInitialize(version: u32, coordinate_system: u32, processor: u32, functions: *const unsafe extern "C" fn(), buffer: *mut u8, size: u32) -> i32
+);
+
+import!(
+    /// Stops the avatar system.
+    pub XamAvatarShutdown() -> i32
+);
+
+import!(
+    /// Reads the 1000-byte avatar description of a signed-in profile.
+    pub XamAvatarGetMetadataLocalUser(user: u32, metadata: *mut u8, overlapped: *mut Overlapped) -> u32
+);
+
+import!(
+    /// The buffer sizes [`XamAvatarGetAssets`] needs for the components in
+    /// `mask` (13 bits).
+    pub XamAvatarGetAssetsResultSize(mask: u32, cpu_size: *mut u32, gpu_size: *mut u32) -> i32
+);
+
+import!(
+    /// Loads the models and textures of an avatar. `result` is ordinary
+    /// memory and `gpu` is physical memory, of the sizes
+    /// [`XamAvatarGetAssetsResultSize`] gives.
+    pub XamAvatarGetAssets(metadata: *const u8, mask: u32, flags: u32, result: *mut u8, gpu: *mut u8, overlapped: *mut Overlapped) -> u32
 );

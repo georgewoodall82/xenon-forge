@@ -1406,6 +1406,41 @@ import!(
 );
 
 import!(
+    /// Writes into `commands` the packets that set the display's scaler to
+    /// show a front buffer on the output, and returns how many dwords it
+    /// wrote. Origins and sizes are x or width in the high half. `parameters`
+    /// is the 1408-byte block of register values and filter coefficients that
+    /// the graphics library computes for the pair of sizes.
+    pub VdInitializeScalerCommandBuffer(
+        source_origin: u32,
+        source_size: u32,
+        destination_origin: u32,
+        destination_size: u32,
+        front_buffer_size: u32,
+        vertical_filter: u32,
+        vertical_parameters: *const u32,
+        horizontal_filter: u32,
+        horizontal_parameters: *const u32,
+        parameters: *const u32,
+        commands: *mut u32,
+        capacity: u32,
+    ) -> u32
+);
+
+import!(
+    /// Fills the 0x30-byte `XVIDEO_MODE` with the mode the console outputs.
+    pub VdQueryVideoMode(mode: *mut u32) -> ()
+);
+
+import!(
+    /// Keeps the front buffer `display` describes on screen across a change
+    /// of title, or stops doing so when it is all zero. Nonzero when
+    /// `previous` was filled in with one that had been kept, whose first word
+    /// is the address of memory that is now the caller's to free.
+    pub VdPersistDisplay(display: *const u32, previous: *mut u32) -> u32
+);
+
+import!(
     /// Overrides the display mode; nonzero on success. `scan` is 1 for
     /// interlaced and 2 for progressive [INFERENCE]; `parameters` may be
     /// null. All zero arguments remove the override.

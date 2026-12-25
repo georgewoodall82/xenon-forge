@@ -12,6 +12,8 @@ value_enum! {
         Reboot = 1,
         /// Reset through the system management controller.
         SmcReset = 4,
+        /// `HalPowerDownRoutine`: turn the console off.
+        PowerDown = 5,
         /// Restart the system software. Stock XBDM uses it for a reboot.
         RebootQuiesce = 6,
     }

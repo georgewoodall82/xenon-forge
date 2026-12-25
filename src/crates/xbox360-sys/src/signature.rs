@@ -44,6 +44,8 @@ signature!(variadic A, B, C, D, E, F, G);
 signature!(variadic A, B, C, D, E, F, G, H);
 signature!(variadic A, B, C, D, E, F, G, H, I);
 signature!(variadic A, B, C, D, E, F, G, H, I, J);
+signature!(variadic A, B, C, D, E, F, G, H, I, J, K);
+signature!(variadic A, B, C, D, E, F, G, H, I, J, K, L);
 
 /// Whether the C declaration `_declaration` passes its arguments and result
 /// with the classes `parameters` and `result`.
