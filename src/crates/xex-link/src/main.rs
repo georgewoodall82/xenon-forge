@@ -19,6 +19,7 @@ mod pdata;
 mod pe;
 mod resources;
 mod script;
+mod system_flags;
 
 use std::process::ExitCode;
 

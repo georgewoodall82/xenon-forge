@@ -38,6 +38,7 @@ manifest keys:
   base_version = \"VER\"    minimum loader version, same format (default \"0.0.0.0\")
   image_flags = [\"FLAG\"]  ImageFlags names or \"0xHEX\" (default [])
   module_flags = [\"FLAG\"] ModuleFlags names or \"0xHEX\" (default [\"TITLE\"])
+  system_flags = [\"FLAG\"] SystemFlags names or \"0xHEX\" (default [])
   bounding_path = \"PATH\"  device path the loaded file must resolve to
   compress = BOOL         LZX-compress the image (Normal, 64 KB window; default false)
   encrypt = \"TARGET\"      encrypt payload with the \"devkit\" or \"retail\" master key

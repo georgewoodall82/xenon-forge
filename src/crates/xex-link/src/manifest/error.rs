@@ -102,6 +102,7 @@ pub enum ManifestKey {
     ExportsMinVersion,
     ImageFlags,
     ModuleFlags,
+    SystemFlags,
 }
 
 impl std::fmt::Display for ManifestKey {
@@ -114,6 +115,7 @@ impl std::fmt::Display for ManifestKey {
             Self::ExportsMinVersion => "exports.min_version",
             Self::ImageFlags => "image_flags",
             Self::ModuleFlags => "module_flags",
+            Self::SystemFlags => "system_flags",
         })
     }
 }

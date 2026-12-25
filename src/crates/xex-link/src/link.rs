@@ -24,6 +24,7 @@ use crate::layout::page_size;
 use crate::pdata::exception_directory;
 use crate::pe;
 use crate::resources::place_resources;
+use crate::system_flags;
 
 /// Link the ELF at `config.input` into a XEX at `config.output` and print a
 /// summary line.
@@ -143,7 +144,10 @@ pub fn link(config: Config) -> Result<()> {
         builder = builder.tls_info(TlsInfo { slot_count, raw_data_address: 0, data_size: 0, raw_data_size: 0 });
     }
 
-    let xex = builder.build().map_err(|e| XexLinkError::Xex(format!("{e:?}")).into_report())?;
+    let mut xex = builder.build().map_err(|e| XexLinkError::Xex(format!("{e:?}")).into_report())?;
+    if !manifest.system_flags.is_empty() {
+        xex = system_flags::add(&xex, manifest.system_flags).map_err(|e| XexLinkError::Xex(e).into_report())?;
+    }
 
     io(&output, std::fs::write(&output, &xex))?;
 

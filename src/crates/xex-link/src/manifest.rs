@@ -15,6 +15,7 @@ use xex2::builder::BoundingPath;
 use xex2::builder::EncryptionTarget;
 use xex2::opt::ImageFlags;
 use xex2::opt::ModuleFlags;
+use xex2::opt::SystemFlags;
 
 use crate::imports::ExportingModule;
 use crate::imports::LIBRARIES;
@@ -47,6 +48,8 @@ pub struct Manifest {
     pub base_version: Version,
     pub image_flags: ImageFlags,
     pub module_flags: ModuleFlags,
+    /// Privileges 0 to 31, recorded in the system flags header if any is set.
+    pub system_flags: SystemFlags,
     pub bounding_path: Option<BoundingPath>,
     pub compress: bool,
     pub encryption_target: Option<EncryptionTarget>,
@@ -105,6 +108,7 @@ impl Default for Manifest {
             base_version: Version::from(0u32),
             image_flags: ImageFlags::empty(),
             module_flags: ModuleFlags::TITLE,
+            system_flags: SystemFlags::empty(),
             bounding_path: None,
             compress: false,
             encryption_target: None,
@@ -144,6 +148,7 @@ struct RawManifest {
     image_flags: Option<Vec<Spanned<String>>>,
     page_size: Option<Spanned<u32>>,
     module_flags: Option<Vec<Spanned<String>>>,
+    system_flags: Option<Vec<Spanned<String>>>,
     bounding_path: Option<Spanned<String>>,
     compress: Option<bool>,
     encrypt: Option<RawEncryptionTarget>,
@@ -167,6 +172,11 @@ impl RawManifest {
         let module_flags = match self.module_flags {
             Some(names) => flags(text, ManifestKey::ModuleFlags, names)?,
             None => defaults.module_flags,
+        };
+
+        let system_flags = match self.system_flags {
+            Some(names) => flags(text, ManifestKey::SystemFlags, names)?,
+            None => defaults.system_flags,
         };
 
         let (load_address, location) = match self.load_address {
@@ -247,6 +257,7 @@ impl RawManifest {
             base_version: version(text, ManifestKey::BaseVersion, self.base_version, defaults.base_version)?,
             image_flags,
             module_flags,
+            system_flags,
             bounding_path,
             compress: self.compress.unwrap_or(defaults.compress),
             encryption_target: self.encrypt.map(|target| match target {
@@ -407,6 +418,7 @@ version = "2.0.21256.0"
 base_version = "0x20000000"
 image_flags = ["SMALL_PAGES", "0x40000000"]
 module_flags = ["TITLE", "DLL"]
+system_flags = ["NO_FORCED_REBOOT", "0x40"]
 bounding_path = '\Device\Harddisk0\Partition1\DEVKIT\FlashEx\xbdm.xex'
 compress = true
 encrypt = "retail"
@@ -431,6 +443,7 @@ min_version = "2.0.1861.0"
                 base_version: Version { major: 2, minor: 0, build: 0, revision: 0 },
                 image_flags: ImageFlags::SMALL_PAGES | ImageFlags::from_bits_retain(0x4000_0000),
                 module_flags: ModuleFlags::TITLE | ModuleFlags::DLL,
+                system_flags: SystemFlags::NO_FORCED_REBOOT | SystemFlags::INSECURE_SOCKETS,
                 bounding_path: Some(
                     BoundingPath::new(r"\Device\Harddisk0\Partition1\DEVKIT\FlashEx\xbdm.xex").unwrap()
                 ),
