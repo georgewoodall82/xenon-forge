@@ -1621,6 +1621,9 @@ import!(
 
 import!(
     /// Reads the 1000-byte avatar description of a signed-in profile.
+    ///
+    /// Returns a negative number on failure. Anything else, 0 included, means
+    /// the work is queued: wait for `overlapped` before reading `metadata`.
     pub XamAvatarGetMetadataLocalUser(user: u32, metadata: *mut u8, overlapped: *mut Overlapped) -> u32
 );
 
@@ -1633,6 +1636,7 @@ import!(
 import!(
     /// Loads the models and textures of an avatar. `result` is ordinary
     /// memory and `gpu` is physical memory, of the sizes
-    /// [`XamAvatarGetAssetsResultSize`] gives.
+    /// [`XamAvatarGetAssetsResultSize`] gives. Returns as
+    /// [`XamAvatarGetMetadataLocalUser`] does.
     pub XamAvatarGetAssets(metadata: *const u8, mask: u32, flags: u32, result: *mut u8, gpu: *mut u8, overlapped: *mut Overlapped) -> u32
 );
