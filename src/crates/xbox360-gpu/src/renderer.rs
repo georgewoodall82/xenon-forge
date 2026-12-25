@@ -48,6 +48,7 @@ const TILE_EDGE: u32 = 32;
 const TILE_BYTES: u32 = TILE_EDGE * TILE_EDGE * TEXEL_BYTES;
 
 mod register {
+    pub const SCREEN_SCISSOR: u16 = 0x200e;
     pub const WINDOW_OFFSET: u16 = 0x2080;
     pub const WINDOW_SCISSOR: u16 = 0x2081;
     pub const DEPTH_2203: u16 = 0x2203;
@@ -175,6 +176,9 @@ const EDRAM_TILES: u32 = 0x800;
 /// captured command streams (xenos-gpu.md). Where a field's meaning is
 /// known it is built from named parts.
 mod value {
+    /// Screen scissor, top left and bottom right: never narrows the window
+    /// scissor, as D3D leaves it.
+    pub const SCREEN_SCISSOR: [u32; 2] = [0, 8192 << 16 | 8192];
     pub const MISC_05C8: u32 = 0x0002_0000;
     pub const MISC_0F01: u32 = 0x0000_200e;
     pub const MISC_2100_DRAW: u32 = 0x00ff_ffff;
@@ -209,6 +213,9 @@ mod value {
     pub const RESOLVE_DESTINATION_FORMAT: u32 = 0x0100_0300;
     pub const RESOLVE_EVENT: u32 = 6;
     pub const COHERENCY_START: u32 = 0x0001_0000;
+    /// Drop what the vertex and texture caches hold of a range, as D3D does
+    /// before drawing from memory the CPU has rewritten.
+    pub const COHERENCY_FETCH_CACHES: u32 = 0x0300_0000;
     pub const COHERENCY_RANGE: [u32; 2] = [0, 0x1000];
     pub const COHERENCY_BUSY: u32 = 0x8000_0000;
     pub const WAIT_INTERVAL: u32 = 8;
@@ -286,6 +293,17 @@ const RADIAL_CENTER: f32 = 0.5;
 
 /// Corners of the resolve rect list.
 const RESOLVE_CORNERS: u32 = 3;
+/// Dwords per corner of the packed copy of the resolve rect: position x, y.
+const PACKED_CORNER_DWORDS: u32 = 2;
+/// Draw vertices of arena space that the packed corners take.
+const PACKED_ARENA_VERTICES: usize = (RESOLVE_CORNERS * PACKED_CORNER_DWORDS).div_ceil(shader::VERTEX_DWORDS) as usize;
+/// Draw vertices of arena space that one resolve takes: the corners the
+/// vertex program fetches and their packed copy.
+const RESOLVE_ARENA_VERTICES: usize = RESOLVE_CORNERS as usize + PACKED_ARENA_VERTICES;
+/// The vertex fetch constant in which the retail graphics library leaves the
+/// packed corners. Xenia copies from these instead of running the vertex
+/// program; the draw program fetches from another constant.
+const PACKED_FETCH_CONSTANT: u32 = 0;
 /// Value written to the flush registers after a resolve.
 const FLUSH: u32 = 1;
 /// Vertices of the clear rect (two triangles).
@@ -552,6 +570,17 @@ impl Arena<'_> {
         self.written += shader::VERTEX_DWORDS as usize;
     }
 
+    /// Writes the corners of a resolve rect list as bare positions, padded
+    /// to whole draw vertices, and returns their byte offset in the arena.
+    fn push_packed_corners(&mut self, corners: [[f32; 2]; RESOLVE_CORNERS as usize]) -> u32 {
+        let start = self.written;
+        for (index, value) in corners.iter().flatten().enumerate() {
+            self.words[start + index] = value.to_bits();
+        }
+        self.written += PACKED_ARENA_VERTICES * shader::VERTEX_DWORDS as usize;
+        (start * 4) as u32
+    }
+
     fn vertex_count(&self) -> usize {
         self.written / shader::VERTEX_DWORDS as usize
     }
@@ -673,9 +702,23 @@ impl Gpu {
     /// target. Commands whose texture does not exist draw nothing, as in
     /// every backend.
     pub fn render(&mut self, display: &mut Display, list: &DrawList) -> Result<(), GpuError> {
+        self.draw_frame(display, list)?;
+        display.present_gpu_frame();
+        Ok(())
+    }
+
+    /// As [`Self::render`] without the flip: the frame is left in the back
+    /// buffer, to be looked at or drawn again before it is shown.
+    pub fn render_unshown(&mut self, display: &mut Display, list: &DrawList) -> Result<(), GpuError> {
+        self.draw_frame(display, list)?;
+        display.hold_gpu_frame();
+        Ok(())
+    }
+
+    fn draw_frame(&mut self, display: &mut Display, list: &DrawList) -> Result<(), GpuError> {
         let vertices_of = |commands: &[DrawCommand]| -> usize { commands.iter().map(|command| list.command_triangles(command).len() * 3).sum() };
         // Each surface takes a clear rect and resolve corners from the arena.
-        let surface_vertices = CLEAR_VERTICES + RESOLVE_CORNERS as usize;
+        let surface_vertices = CLEAR_VERTICES + RESOLVE_ARENA_VERTICES;
         let mut needed = vertices_of(list.commands()) + surface_vertices;
         for pass in list.target_passes() {
             if let Some(target) = self.textures.get(pass.target()).and_then(Texture::target_layout) {
@@ -700,6 +743,9 @@ impl Gpu {
         let commands = &mut Commands { ring };
         let frame = Surface { width: back.size.width, height: back.size.height };
         surface_state(commands, frame);
+        // This arena held the frame before last, which the vertex cache may
+        // still hold some of.
+        fetch_cache_flush(commands, arena_address, ARENA_BYTES);
         if self.textures_changed {
             coherency_flush(commands);
             self.textures_changed = false;
@@ -759,7 +805,6 @@ impl Gpu {
         pass.resolve(frame, ResolveDestination { address: back.address.0, pitch: back.pitch, height: frame.height });
 
         self.loaded = Some(LoadedPrograms { epoch, pixel: programs.loaded });
-        display.present_gpu_frame();
         Ok(())
     }
 }
@@ -930,15 +975,18 @@ impl PassContext<'_, '_, '_> {
     fn resolve(&mut self, surface: Surface, destination: ResolveDestination) {
         let first = self.vertices.vertex_count();
         let (width, height) = (surface.width as f32, surface.height as f32);
-        for (x, y) in [(0.0, 0.0), (width, 0.0), (0.0, height)] {
-            self.vertices.push(&Vertex { position: [x, y], uv: [0.0, 0.0], color: Rgba8::TRANSPARENT });
+        let corners = [[0.0, 0.0], [width, 0.0], [0.0, height]];
+        for position in corners {
+            self.vertices.push(&Vertex { position, uv: [0.0, 0.0], color: Rgba8::TRANSPARENT });
         }
-        resolve(self.commands, surface, destination, self.arena, first);
+        let packed = self.arena + self.vertices.push_packed_corners(corners);
+        resolve(self.commands, surface, destination, self.arena, first, packed);
     }
 }
 
 /// Window, surface, viewport and render state for drawing into `surface`.
 fn surface_state(commands: &mut Commands, surface: Surface) {
+    commands.registers(register::SCREEN_SCISSOR, &value::SCREEN_SCISSOR);
     commands.registers(register::WINDOW_OFFSET, &[0, 0, surface.corner()]);
     commands.registers(register::MISC_05C8, &[value::MISC_05C8]);
     commands.registers(register::MISC_0F01, &[value::MISC_0F01]);
@@ -961,6 +1009,13 @@ fn surface_state(commands: &mut Commands, surface: Surface) {
     commands.registers(register::MODE_CONTROL, &[Mode::Draw as u32]);
     commands.registers(register::BLEND_CONTROL_1, &[normal, normal, normal]);
     commands.packet(opcode::STATE_3B, &[value::STATE_3B_FRAME]);
+}
+
+/// Make the next fetches from `size` bytes at `address` read memory.
+fn fetch_cache_flush(commands: &mut Commands, address: u32, size: u32) {
+    commands.registers(register::COHERENCY_STATUS, &[value::COHERENCY_FETCH_CACHES]);
+    commands.registers(register::COHERENCY_SIZE, &[size, address]);
+    commands.packet(opcode::WAIT, &[WAIT_REGISTER_EQUAL, u32::from(register::COHERENCY_STATUS), 0, value::COHERENCY_BUSY, value::WAIT_INTERVAL]);
 }
 
 /// Make the GPU's caches coherent with memory the CPU wrote, then wait for
@@ -1049,11 +1104,21 @@ fn draw(
     commands.packet(opcode::DRAW, &[0, draw_control(count as u32, Primitive::TriangleList)]);
 }
 
+/// Writes the vertex fetch constant of the packed resolve corners at
+/// `address`. It shares registers with texture constant 0, which every
+/// textured draw writes again.
+fn packed_source(commands: &mut Commands, address: u32) {
+    let slot = register::FETCH_CONSTANTS + (PACKED_FETCH_CONSTANT * 2) as u16;
+    let dwords = RESOLVE_CORNERS * PACKED_CORNER_DWORDS;
+    commands.registers(slot, &[address | fetch::TYPE_VERTEX, vertex_fetch_size(dwords)]);
+}
+
 /// Copy `surface` to `destination` (D3D's resolve, 0x92134FF0, writes the
 /// destination's texel pitch and its height in rows into 0x231A). The rect
 /// list of the copy is three arena vertices from `first` in the draw
-/// layout, run through the resident vertex program.
-fn resolve(commands: &mut Commands, surface: Surface, destination: ResolveDestination, arena: u32, first: usize) {
+/// layout, run through the resident vertex program: no shader is loaded in
+/// the middle of a frame. `packed` holds the same corners for Xenia.
+fn resolve(commands: &mut Commands, surface: Surface, destination: ResolveDestination, arena: u32, first: usize, packed: u32) {
     commands.registers(register::WINDOW_SCISSOR, &[0, surface.corner()]);
     commands.registers(register::SURFACE, &[surface_info(surface.width), 0]);
     commands.registers(register::COPY_2301, &[0]);
@@ -1066,6 +1131,7 @@ fn resolve(commands: &mut Commands, surface: Surface, destination: ResolveDestin
     commands.registers(register::CLIP_CONTROL, &[value::CLIP_CONTROL, value::SETUP_CONTROL, value::VIEWPORT_TRANSFORM_PIXELS]);
     commands.registers(register::MASK_2312, &[value::MASK_2312]);
     vertex_source(commands, arena, first, RESOLVE_CORNERS as usize);
+    packed_source(commands, packed);
     commands.packet(opcode::DRAW_SHORT, &[draw_control(RESOLVE_CORNERS, Primitive::RectList)]);
     commands.packet(opcode::RESOLVE_EVENT, &[value::RESOLVE_EVENT]);
     commands.registers(register::RESOLVE, &[0]);

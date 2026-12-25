@@ -25,8 +25,30 @@ pub use self::console::Display;
 pub use self::console::ShaderEpoch;
 #[cfg(target_os = "xbox360")]
 pub use self::console::ShaderOwner;
+#[cfg(target_os = "xbox360")]
+pub use self::console::Takeover;
 pub use self::error::BufferKind;
 pub use self::error::DisplayError;
+
+/// Dwords of packets the scaler set-up may take, as D3D allows.
+pub const SCALER_DWORDS: usize = 200;
+
+/// The arguments of `VdInitializeScalerCommandBuffer` for one pair of front
+/// buffer and output sizes. Origins and sizes are x or width in the high
+/// half.
+pub struct Scaler {
+    pub source_origin: u32,
+    pub source_size: u32,
+    pub destination_origin: u32,
+    pub destination_size: u32,
+    pub front_buffer_size: u32,
+    pub vertical_filter: u32,
+    pub horizontal_filter: u32,
+    pub capacity: u32,
+    pub vertical: [u32; 4],
+    pub horizontal: [u32; 4],
+    pub parameters: [u32; 352],
+}
 
 /// Size of a frame in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,8 +129,15 @@ mod console {
     use xbox360_sys::xboxkrnl::VdGetCurrentDisplayInformation;
     use xbox360_sys::xboxkrnl::VdGetSystemCommandBuffer;
     use xbox360_sys::xboxkrnl::VdInitializeEngines;
+    use xbox360_sys::xboxkrnl::MemoryRegion;
+    use xbox360_sys::xboxkrnl::MmFreePhysicalMemory;
+    use xbox360_sys::xboxkrnl::VdPersistDisplay;
+    use xbox360_sys::xboxkrnl::VdSetDisplayMode;
+    use xbox360_sys::xboxkrnl::VdInitializeScalerCommandBuffer;
     use xbox360_sys::xboxkrnl::VdRetrainEDRAM;
     use xbox360_sys::xboxkrnl::VdRetrainEDRAMWorker;
+    use xbox360_sys::xboxkrnl::KeDelayExecutionThread;
+    use xbox360_sys::xboxkrnl::ProcessorMode;
     use xbox360_sys::xboxkrnl::VdShutdownEngines;
     use xbox360_sys::xboxkrnl::VdSwap;
 
@@ -118,6 +147,8 @@ mod console {
     use super::TiledWindow;
     use super::FrameSize;
     use super::FrameView;
+    use super::SCALER_DWORDS;
+    use super::Scaler;
     use super::fetch;
     use super::memory::Caching;
     use super::memory::GpuAddress;
@@ -149,6 +180,34 @@ mod console {
     const SWAP_DWORDS: u32 = 64;
     /// Scanout register writes ahead of the swap.
     const FLIP_DWORDS: u32 = 2 + 4 + 2;
+
+    /// The flags D3D gives `VdSetDisplayMode` for an 8:8:8:8 front buffer in
+    /// the default color space.
+    const DISPLAY_MODE_FLAGS: u32 = 0x4000_0000;
+    /// The display controller register that D3D clears bit 0 of after the
+    /// first swap that follows a mode change.
+    const SCREEN_BLANK: u32 = 0x1e4e;
+
+    /// Display controller registers D3D writes around a scaler change, under
+    /// the names the Radeon register set suggests: the scaler's enable and
+    /// update lock, and the surface update lock and flip control.
+    const SCALER_ENABLE: u16 = 0x1964;
+    const SCALER_UPDATE: u16 = 0x1973;
+    const SURFACE_UPDATE_LOCK: u16 = 0x1838;
+    const FLIP_CONTROL: u16 = 0x1852;
+    const SCALER_LOCKED: u32 = 0x0001_0000;
+    /// The colour lookup table every scanned out pixel goes through: the
+    /// table's mode and index, which channels a write reaches, and a write of
+    /// one entry as three 10-bit channels.
+    const LUT_MODE: u16 = 0x1921;
+    const LUT_INDEX: u16 = 0x1922;
+    const LUT_COLOR: u16 = 0x1925;
+    const LUT_WRITE_MASK: u16 = 0x1927;
+    const OPCODE_CONDITIONAL_WRITE: u8 = 0x45;
+    const WRITE_ALWAYS: u32 = 7;
+    /// Wait packet: until the register and the mask equal the value.
+    const OPCODE_WAIT: u8 = 0x3c;
+    const WAIT_REGISTER_EQUAL: u32 = 3;
 
     /// Command capacity D3D gives each `VdRetrainEDRAM` step, in dwords.
     const RETRAIN_COMMAND_DWORDS: u32 = 0x1000;
@@ -240,7 +299,17 @@ mod console {
                     surface: size,
                     window,
                 })?;
-            let pitch_tiles = size.width / TILE_EDGE;
+            Self::with_window(size, window)
+        }
+
+        /// Front buffers for a `size` surface, all of it shown.
+        fn of_size(size: FrameSize) -> Result<Self, DisplayError> {
+            let window = TiledWindow { tile_x: 0, tile_y: 0, size };
+            Self::with_window(size, window)
+        }
+
+        fn with_window(size: FrameSize, window: TiledWindow) -> Result<Self, DisplayError> {
+            let pitch_tiles = size.width.div_ceil(TILE_EDGE);
             let tiles_high = size.height.div_ceil(TILE_EDGE);
             let bytes = pitch_tiles * tiles_high * TILE_EDGE * TILE_EDGE * 4;
             let front_buffer = || {
@@ -297,19 +366,30 @@ mod console {
         pending: Option<Flip>,
         shader_epoch: ShaderEpoch,
         shader_owner: Option<ShaderOwner>,
+        /// Set until the screen has been taken over after the first flip.
+        first_flip: bool,
+        scaler: Option<&'static Scaler>,
+        /// What happened then.
+        takeover: Option<Takeover>,
+    }
+
+    /// What taking over the screen reported.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Takeover {
+        /// Dwords of scaler packets the kernel wrote; 0 without a scaler.
+        pub scaler_dwords: u32,
+        /// What `VdPersistDisplay` returned, and the block it filled in.
+        pub kept: u32,
+        pub previous: [u32; 4],
     }
 
     impl Display {
         /// Take the GPU and set up two front buffers of the current display
         /// surface size. Frames have the size of the part of the surface
         /// that is displayed.
-        pub fn new() -> Result<Self, DisplayError> {
-            let Surface {
-                buffers,
-                pitch_tiles,
-                window,
-            } = Surface::current()?;
-
+        /// With a `scaler` the frames have its front buffer's size; without
+        /// one they have the size of the surface the last title left.
+        pub fn new(scaler: Option<&'static Scaler>) -> Result<Self, DisplayError> {
             if ENGINES_OWNED.swap(true, Ordering::AcqRel) {
                 return Err(DisplayError::AlreadyOpen);
             }
@@ -323,7 +403,25 @@ mod console {
                 release_engines();
                 return Err(DisplayError::OutOfMemory { buffer: BufferKind::Ring });
             };
-            let mut display = Self { ring, buffers, back: 0, pitch_tiles, window, pending: None, shader_epoch: ShaderEpoch::next(), shader_owner: None };
+            let surface = match scaler {
+                Some(scaler) => Surface::of_size(FrameSize {
+                    width: scaler.front_buffer_size >> 16,
+                    height: scaler.front_buffer_size & 0xffff,
+                }),
+                None => Surface::current(),
+            };
+            let Surface {
+                buffers,
+                pitch_tiles,
+                window,
+            } = match surface {
+                Ok(surface) => surface,
+                Err(error) => {
+                    release_engines();
+                    return Err(error);
+                }
+            };
+            let mut display = Self { ring, buffers, back: 0, pitch_tiles, window, pending: None, shader_epoch: ShaderEpoch::next(), shader_owner: None, first_flip: true, scaler, takeover: None };
             display.retrain_edram(Retraining::AtInit);
             Ok(display)
         }
@@ -460,6 +558,33 @@ mod console {
             (back, &mut self.ring)
         }
 
+        /// How many of up to 1024 pixels sampled from the last flipped
+        /// buffer are not zero, to tell a frame that was never written from
+        /// a dark picture. Call once the GPU has finished the frame.
+        pub fn sample_shown(&mut self) -> usize {
+            let words = self.buffers[self.back ^ 1].memory.words();
+            let step = (words.len() / 1024).max(1);
+            words.iter().step_by(step).take(1024).filter(|&&word| word != 0).count()
+        }
+
+        /// Fill 1024 pixels spread over the back buffer with a mark, once it
+        /// is off screen.
+        pub fn mark_back_buffer(&mut self) {
+            self.wait_for_flip();
+            let words = self.buffers[self.back].memory.words();
+            let step = (words.len() / 1024).max(1);
+            for word in words.iter_mut().step_by(step).take(1024) {
+                *word = BUFFER_MARK;
+            }
+        }
+
+        /// How many marked pixels the back buffer still has.
+        pub fn marks_in_back_buffer(&mut self) -> usize {
+            let words = self.buffers[self.back].memory.words();
+            let step = (words.len() / 1024).max(1);
+            words.iter().step_by(step).take(1024).filter(|&&word| word == BUFFER_MARK).count()
+        }
+
         /// The command ring, to observe GPU progress.
         pub fn ring(&self) -> &Ring {
             &self.ring
@@ -476,6 +601,13 @@ mod console {
             self.back ^= 1;
         }
 
+        /// Submit the commands of [`Self::begin_gpu_frame`] without flipping
+        /// to the buffer.
+        pub fn hold_gpu_frame(&mut self) {
+            self.ring.wait_for_pipeline();
+            self.ring.kick();
+        }
+
         /// Wait until the last submitted flip is latched by the display.
         /// The swap identifier can land before the display controller has
         /// taken the address write, so the address is also read back before
@@ -484,17 +616,26 @@ mod console {
             let Some(flip) = self.pending else {
                 return;
             };
+            let mut spins = 0;
             while !flip.identifier.reached_by(self.ring.completed_identifier()) {
-                processor::low_priority_hint();
+                relax(&mut spins);
             }
             let registers = GpuRegisters::get();
-            while registers.register(SCANOUT_ADDRESS).read() != flip.address.0 {
-                processor::low_priority_hint();
+            // A display that never latches must not stop the title.
+            let mut polls = 0;
+            let mut wait = |spins: &mut u32| {
+                relax(spins);
+                polls += 1;
+                polls < FLIP_POLL_LIMIT
+            };
+            let mut latched = true;
+            while latched && registers.register(SCANOUT_ADDRESS).read() != flip.address.0 {
+                latched = wait(&mut spins);
             }
             // A write during the blank that latched the flip takes effect at
             // once, so waiting out that blank keeps it to one flip per refresh.
-            while registers.register(SCANOUT_UPDATE).read() & (UPDATE_PENDING | UPDATE_TAKEN) != 0 {
-                processor::low_priority_hint();
+            while latched && registers.register(SCANOUT_UPDATE).read() & (UPDATE_PENDING | UPDATE_TAKEN) != 0 {
+                latched = wait(&mut spins);
             }
         }
 
@@ -516,7 +657,10 @@ mod console {
             words[6] = type0(SCANOUT_FORMAT_1930, 1);
             words[7] = 0;
             let swap = &mut words[FLIP_DWORDS as usize..];
-            let mut outputs = [0u32; 5];
+            // The console's library fills these in before the call and Xenia
+            // reads them; the kernel overwrites them only when the system
+            // command buffer carries optional state.
+            let mut outputs = fetch::swap_arguments(fetch_constant);
             let [out0, out1, out2, out3, out4] = &mut outputs;
             // SAFETY: `swap` has the 64 dwords VdSwap writes; the identifier
             // address is the writeback dword the ring registered.
@@ -541,7 +685,177 @@ mod console {
             self.ring.kick();
             self.retrain_edram(Retraining::AfterSwap);
             self.pending = Some(Flip { identifier: SwapIdentifier(identifier), address });
+            if self.first_flip {
+                self.first_flip = false;
+                self.take_over_screen(address);
+            }
         }
+
+        /// What D3D does after a title's first swap: set the video mode and
+        /// the scaler, show the picture, and let go of the one an earlier
+        /// title left on screen.
+        fn take_over_screen(&mut self, address: GpuAddress) {
+            // SAFETY: takes no pointers.
+            unsafe { VdSetDisplayMode(DISPLAY_MODE_FLAGS) };
+            let scaler_dwords = match self.scaler {
+                Some(scaler) => self.set_up_scaler(scaler, address),
+                None => 0,
+            };
+            self.load_identity_lut();
+            let words = self.ring.reserve(4);
+            words.copy_from_slice(&[type3(OPCODE_REGISTER_READ_MODIFY_WRITE, 3), SCREEN_BLANK, !1, 0]);
+            self.ring.commit(4);
+            self.ring.kick();
+            let none = [0u32; 4];
+            let mut previous = [0u32; 4];
+            // SAFETY: both blocks are live and larger than the 12 bytes used.
+            let kept = unsafe { VdPersistDisplay(none.as_ptr(), previous.as_mut_ptr()) };
+            if kept != 0 && previous[0] != 0 {
+                // SAFETY: the kernel hands the kept buffer to the caller, and
+                // nothing shows it any more. D3D frees it from this region.
+                unsafe { MmFreePhysicalMemory(MemoryRegion::Title, previous[0]) };
+            }
+            self.takeover = Some(Takeover { scaler_dwords, kept, previous });
+        }
+
+        /// Fill the lookup table so that colours reach the screen unchanged.
+        /// A title that blanks the screen leaves it all black, and D3D loads
+        /// it again when it next presents, so this does too.
+        fn load_identity_lut(&mut self) {
+            let words = self.ring.reserve(5);
+            words.copy_from_slice(&[type0(LUT_MODE, 2), 0, 0, type0(LUT_WRITE_MASK, 1), 7]);
+            self.ring.commit(5);
+            for index in 0..256u32 {
+                let level = (index << 2) | (index >> 6);
+                let color = (level << 20) | (level << 10) | level;
+                let words = self.ring.reserve(9);
+                words.copy_from_slice(&[
+                    type0(LUT_COLOR, 1),
+                    color,
+                    // D3D steps the index with a write that always happens.
+                    type3(OPCODE_CONDITIONAL_WRITE, 6),
+                    WRITE_ALWAYS,
+                    u32::from(LUT_COLOR),
+                    color,
+                    u32::MAX,
+                    u32::from(LUT_INDEX),
+                    index + 1,
+                ]);
+                self.ring.commit(9);
+            }
+        }
+
+        /// The packets of D3D's present when the scaler changes: the kernel's
+        /// own between a lock and an unlock of the display registers, with
+        /// the surface to show.
+        fn set_up_scaler(&mut self, scaler: &Scaler, address: GpuAddress) -> u32 {
+            // Type-2 packets, which do nothing, where the kernel leaves off.
+            let mut commands = [0x8000_0000u32; SCALER_DWORDS];
+            // SAFETY: each pointer is to a live array of the size the kernel
+            // reads or, for `commands`, the capacity passed.
+            let written = unsafe {
+                VdInitializeScalerCommandBuffer(
+                    scaler.source_origin,
+                    scaler.source_size,
+                    scaler.destination_origin,
+                    scaler.destination_size,
+                    scaler.front_buffer_size,
+                    scaler.vertical_filter,
+                    scaler.vertical.as_ptr(),
+                    scaler.horizontal_filter,
+                    scaler.horizontal.as_ptr(),
+                    scaler.parameters.as_ptr(),
+                    commands.as_mut_ptr(),
+                    SCALER_DWORDS as u32,
+                )
+            };
+            let count = (written as usize).min(SCALER_DWORDS);
+            let idle = [type3(OPCODE_WAIT, 5), WAIT_REGISTER_EQUAL, u32::from(SCALER_UPDATE), 0, 1, 0x100];
+            let lock = [
+                [type0(SCALER_UPDATE, 1), SCALER_LOCKED],
+                [type0(SCALER_ENABLE, 1), 1],
+                [type0(SCALER_UPDATE, 1), 0],
+            ];
+            let words = self.ring.reserve(16);
+            words[..6].copy_from_slice(lock.as_flattened());
+            words[6..12].copy_from_slice(&idle);
+            words[12..].copy_from_slice(&[type0(FLIP_CONTROL, 1), 0, type0(SURFACE_UPDATE_LOCK, 1), 1]);
+            self.ring.commit(16);
+            if count != 0 {
+                self.ring.reserve(count as u32).copy_from_slice(&commands[..count]);
+                self.ring.commit(count as u32);
+            }
+            let words = self.ring.reserve(18);
+            words[..8].copy_from_slice(&[
+                type3(OPCODE_REGISTER_READ_MODIFY_WRITE, 3),
+                u32::from(SCANOUT_CONTROL),
+                SCANOUT_CONTROL_KEEP,
+                0,
+                type0(SCANOUT_FORMAT_1930, 1),
+                0,
+                type0(SCANOUT_ADDRESS, 1),
+                address.0,
+            ]);
+            words[8..10].copy_from_slice(&[type0(SURFACE_UPDATE_LOCK, 1), 0]);
+            words[10..16].copy_from_slice(&idle);
+            // D3D leaves 1 here, so that an address takes effect at the next
+            // line, and times its flips to the blank itself. This crate needs
+            // the controller to hold an address back until the blank.
+            words[16..].copy_from_slice(&[type0(FLIP_CONTROL, 1), 0]);
+            self.ring.commit(18);
+            self.ring.kick();
+            written
+        }
+
+        /// Wait for the GPU to finish the last frame, then give the display
+        /// its address from the processor, as D3D does on each present. The
+        /// write the frame's own commands make is left in place.
+        pub fn finish_flip(&mut self) {
+            let Some(flip) = self.pending.as_ref() else {
+                return;
+            };
+            let address = flip.address.0;
+            let mut spins = 0;
+            let mut polls = 0;
+            // A GPU that has stopped must not stop the processor too.
+            while !self.ring.pipeline_drained() && polls < FLIP_POLL_LIMIT {
+                relax(&mut spins);
+                polls += 1;
+            }
+            // SAFETY: the address is a whole front buffer, written by now.
+            unsafe { GpuRegisters::get().register(SCANOUT_ADDRESS).write(address) };
+        }
+
+        /// What taking over the screen reported, after the first flip.
+        pub fn takeover(&self) -> Option<Takeover> {
+            self.takeover
+        }
+    }
+
+    /// A value no frame of the dashboard holds.
+    const BUFFER_MARK: u32 = 0x1234_5678;
+
+    /// Polls of the display before a flip is taken as done: about 100 ms.
+    const FLIP_POLL_LIMIT: u32 = SPINS_BEFORE_SLEEP + 100;
+
+    /// Polls before a wait starts to sleep: enough for a wait that is about
+    /// to end.
+    const SPINS_BEFORE_SLEEP: u32 = 64;
+
+    /// One step of a wait on the GPU or the display. A long wait, such as the
+    /// one for the vertical blank, sleeps a millisecond at a time, so that the
+    /// processor does not heat the console by spinning.
+    pub(crate) fn relax(spins: &mut u32) {
+        if *spins < SPINS_BEFORE_SLEEP {
+            *spins += 1;
+            processor::low_priority_hint();
+            return;
+        }
+        // Negative is relative, in units of 100 ns.
+        let millisecond: i64 = -10_000;
+        // SAFETY: the interval is a live local; the wait is not alertable, so
+        // no callback runs on this thread.
+        let _ = unsafe { KeDelayExecutionThread(ProcessorMode::Kernel, false, &millisecond) };
     }
 
     impl Drop for Display {

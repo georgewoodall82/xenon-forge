@@ -86,7 +86,7 @@ extern "C" fn main(_context: u32) -> u32 {
 }
 
 fn run() {
-    let mut display = match Display::new() {
+    let mut display = match Display::new(None) {
         Ok(display) => display,
         Err(error) => return println!("gpu: {error}"),
     };
