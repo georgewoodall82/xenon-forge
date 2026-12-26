@@ -5,6 +5,9 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::error::DrawListError;
+use crate::skin::MAX_JOINTS;
+use crate::skin::Pose;
+use crate::skin::SkinId;
 
 /// Premultiplied RGBA color, one byte per channel, red in the low byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -210,11 +213,26 @@ impl Default for ColorWriteMask {
     }
 }
 
-/// A run of triangles sharing one texture, blend mode, clip and color write
-/// mask.
+/// How a mesh uses the depth buffer of its scene target
+/// ([`DrawList::push_mesh`]). A pixel is drawn where it is not behind the one
+/// kept there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Depth {
+    /// The depth of the drawn pixels is kept: a surface.
+    Write,
+    /// The kept depth stays: layers over a surface drawn before.
+    Test,
+}
+
+/// A run of triangles sharing one texture, blend mode, clip, color write mask
+/// and use of depth.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawCommand {
     state: DrawState,
+    /// `None` for flat triangles.
+    depth: Option<Depth>,
+    /// Set for a command that draws a skin, which has no triangles.
+    skin: Option<SkinDraw>,
     /// Range into [`DrawList::triangles`].
     triangles: Range<u32>,
 }
@@ -245,10 +263,32 @@ impl DrawCommand {
         self.state.shadow
     }
 
-    /// Range into [`DrawList::triangles`]; never empty.
+    /// How a mesh uses depth; `None` for flat triangles.
+    pub fn depth(&self) -> Option<Depth> {
+        self.depth
+    }
+
+    /// The skin it draws.
+    pub fn skin(&self) -> Option<SkinDraw> {
+        self.skin
+    }
+
+    /// Range into [`DrawList::triangles`]; empty only for a skin.
     pub fn triangles(&self) -> Range<u32> {
         self.triangles.clone()
     }
+}
+
+/// Triangles of a skin, three vertices each, drawn in a pose of the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkinDraw {
+    pub skin: SkinId,
+    /// The first vertex of the skin drawn.
+    pub first: u32,
+    /// How many vertices, a multiple of three.
+    pub count: u32,
+    /// Which of [`DrawList::poses`], as [`DrawList::add_pose`] numbered it.
+    pub pose: u32,
 }
 
 /// Commands that draw into a render target texture
@@ -277,7 +317,10 @@ impl TargetPass {
 pub struct DrawList {
     clear_color: Option<Rgba8>,
     vertices: Vec<Vertex>,
+    /// The depth of each vertex, 0 for flat ones.
+    depths: Vec<f32>,
     triangles: Vec<[u32; 3]>,
+    poses: Vec<Pose>,
     /// Target pass commands, then frame commands from `frame_start`.
     commands: Vec<DrawCommand>,
     passes: Vec<TargetPass>,
@@ -292,7 +335,9 @@ impl DrawList {
         Self {
             clear_color: None,
             vertices: Vec::new(),
+            depths: Vec::new(),
             triangles: Vec::new(),
+            poses: Vec::new(),
             commands: Vec::new(),
             passes: Vec::new(),
             in_target: false,
@@ -313,9 +358,20 @@ impl DrawList {
         &self.vertices
     }
 
+    /// The depth of each of [`Self::vertices`], from 0 (nearest) to 1. Only
+    /// commands with [`DrawCommand::depth`] use it.
+    pub fn depths(&self) -> &[f32] {
+        &self.depths
+    }
+
     /// Vertex indices into [`Self::vertices`].
     pub fn triangles(&self) -> &[[u32; 3]] {
         &self.triangles
+    }
+
+    /// The poses that skin draws take.
+    pub fn poses(&self) -> &[Pose] {
+        &self.poses
     }
 
     /// Commands drawn to the frame, after every target pass.
@@ -341,7 +397,9 @@ impl DrawList {
     pub fn clear(&mut self) {
         self.clear_color = None;
         self.vertices.clear();
+        self.depths.clear();
         self.triangles.clear();
+        self.poses.clear();
         self.commands.clear();
         self.passes.clear();
         self.in_target = false;
@@ -375,6 +433,83 @@ impl DrawList {
     /// pushes with equal state extend the previous command. Invalid input
     /// leaves the list unchanged.
     pub fn push(&mut self, state: DrawState, vertices: &[Vertex], triangles: &[[u32; 3]]) -> Result<(), DrawListError> {
+        self.append(state, None, vertices, triangles)
+    }
+
+    /// Appends the triangles of a 3D mesh, already projected to pixels, to the
+    /// open target pass, which must draw into a scene target
+    /// ([`crate::texture::TextureStore::create_scene_target`]). `depths` has
+    /// the depth of each vertex, from 0 (nearest) to 1. Attributes are
+    /// interpolated in screen space. Both the color and the alpha channel
+    /// blend as they do on the frame, so the target holds premultiplied
+    /// color.
+    pub fn push_mesh(
+        &mut self,
+        state: DrawState,
+        depth: Depth,
+        vertices: &[Vertex],
+        depths: &[f32],
+        triangles: &[[u32; 3]],
+    ) -> Result<(), DrawListError> {
+        if !self.in_target {
+            return Err(DrawListError::MeshOutsideTarget);
+        }
+        if depths.len() != vertices.len() {
+            return Err(DrawListError::DepthCount { depths: depths.len(), vertex_count: vertices.len() });
+        }
+        if state.shadow.is_some() || state.sampler.mapping != TextureMapping::Direct {
+            return Err(DrawListError::MeshState);
+        }
+        self.append(state, Some((depth, depths)), vertices, triangles)
+    }
+
+    /// Keeps `pose` for the skin draws of this list and returns its number.
+    pub fn add_pose(&mut self, pose: Pose) -> Result<u32, DrawListError> {
+        if pose.joints.is_empty() || pose.joints.len() > MAX_JOINTS {
+            return Err(DrawListError::JointCount { count: pose.joints.len() });
+        }
+        self.poses.push(pose);
+        Ok(self.poses.len() as u32 - 1)
+    }
+
+    /// Draws triangles of a skin into the open target pass, which must draw
+    /// into a scene target, as [`Self::push_mesh`] draws a mesh.
+    pub fn push_skin(&mut self, state: DrawState, depth: Depth, draw: SkinDraw) -> Result<(), DrawListError> {
+        if !self.in_target {
+            return Err(DrawListError::MeshOutsideTarget);
+        }
+        if state.shadow.is_some() || state.sampler.mapping != TextureMapping::Direct {
+            return Err(DrawListError::MeshState);
+        }
+        if draw.pose as usize >= self.poses.len() || !draw.count.is_multiple_of(3) || draw.first.checked_add(draw.count).is_none() {
+            return Err(DrawListError::SkinDraw { first: draw.first, count: draw.count, pose: draw.pose });
+        }
+        if draw.count == 0 {
+            return Ok(());
+        }
+        let at = self.triangles.len() as u32;
+        self.commands.push(DrawCommand { state, depth: Some(depth), skin: Some(draw), triangles: at..at });
+        self.extend_pass();
+        Ok(())
+    }
+
+    /// Makes the open target pass reach the last command.
+    fn extend_pass(&mut self) {
+        if self.in_target
+            && let Some(pass) = self.passes.last_mut()
+        {
+            pass.commands.end = self.commands.len() as u32;
+            self.frame_start = pass.commands.end;
+        }
+    }
+
+    fn append(
+        &mut self,
+        state: DrawState,
+        mesh: Option<(Depth, &[f32])>,
+        vertices: &[Vertex],
+        triangles: &[[u32; 3]],
+    ) -> Result<(), DrawListError> {
         if state.shadow.is_some() && state.texture.is_none() {
             return Err(DrawListError::ShadowWithoutTexture);
         }
@@ -401,6 +536,11 @@ impl DrawList {
             return Ok(());
         }
 
+        let depth = mesh.map(|(depth, _)| depth);
+        match mesh {
+            Some((_, depths)) => self.depths.extend_from_slice(depths),
+            None => self.depths.resize(vertex_count, 0.0),
+        }
         let base = self.vertices.len() as u32;
         let start = self.triangles.len() as u32;
         self.vertices.extend_from_slice(vertices);
@@ -416,6 +556,8 @@ impl DrawList {
             && let Some(last) = self.commands.last_mut()
             && last.triangles.end == start
             && last.state == state
+            && last.depth == depth
+            && last.skin.is_none()
         {
             last.triangles.end = end;
             true
@@ -423,15 +565,9 @@ impl DrawList {
             false
         };
         if !merged {
-            self.commands.push(DrawCommand { state, triangles: start..end });
+            self.commands.push(DrawCommand { state, depth, skin: None, triangles: start..end });
         }
-
-        if self.in_target
-            && let Some(pass) = self.passes.last_mut()
-        {
-            pass.commands.end = self.commands.len() as u32;
-            self.frame_start = pass.commands.end;
-        }
+        self.extend_pass();
 
         Ok(())
     }
@@ -560,6 +696,57 @@ mod tests {
         assert!(list.pass_commands(&passes[1]).is_empty());
         assert_eq!(list.commands().len(), 1);
         assert_eq!(list.commands()[0].triangles(), 1..2);
+    }
+
+    #[test]
+    fn skins_go_to_target_passes_and_stay_commands_of_their_own() {
+        let mut list = DrawList::new();
+        let skin = SkinId(TextureId::new(1, 0));
+        let pose = Pose {
+            joints: std::vec![[[0.0; 4]; 3]],
+            center: [0.0; 2],
+            near_depth: 1.0,
+            normal_scale: [1.0; 3],
+            lighting: crate::skin::Lighting { direction: [0.0, 0.0, 1.0], ambient: 1.0, diffuse: 0.0, rim: 0.0 },
+        };
+        let number = list.add_pose(pose.clone()).unwrap();
+        let draw = SkinDraw { skin, first: 0, count: 6, pose: number };
+
+        assert_eq!(list.push_skin(DrawState::default(), Depth::Write, draw), Err(DrawListError::MeshOutsideTarget));
+        list.begin_target(TextureId::new(0, 0)).unwrap();
+        list.push_skin(DrawState::default(), Depth::Write, draw).unwrap();
+        list.push_mesh(DrawState::default(), Depth::Write, &vertices(3), &[0.0; 3], &[[0, 1, 2]]).unwrap();
+        for wrong in [SkinDraw { count: 4, ..draw }, SkinDraw { pose: 1, ..draw }] {
+            assert!(list.push_skin(DrawState::default(), Depth::Write, wrong).is_err());
+        }
+        list.end_target();
+
+        let commands = list.pass_commands(&list.target_passes()[0]);
+        assert_eq!(commands.len(), 2);
+        assert_eq!((commands[0].skin(), commands[1].skin()), (Some(draw), None));
+        let joints = std::vec![[[0.0; 4]; 3]; MAX_JOINTS + 1];
+        assert!(list.add_pose(Pose { joints, ..pose }).is_err());
+    }
+
+    #[test]
+    fn meshes_go_to_target_passes_and_keep_their_depths() {
+        let mut slots = crate::texture::TextureSlots::new();
+        let target = slots.insert(()).unwrap();
+        let mut list = DrawList::new();
+        let mesh = |list: &mut DrawList, depth| list.push_mesh(DrawState::default(), depth, &vertices(3), &[0.5; 3], &[[0, 1, 2]]);
+
+        assert_eq!(mesh(&mut list, Depth::Write), Err(DrawListError::MeshOutsideTarget));
+        list.begin_target(target).unwrap();
+        mesh(&mut list, Depth::Write).unwrap();
+        mesh(&mut list, Depth::Write).unwrap();
+        mesh(&mut list, Depth::Test).unwrap();
+        list.end_target();
+        list.push(DrawState::default(), &vertices(3), &[[0, 1, 2]]).unwrap();
+
+        let commands = list.pass_commands(&list.target_passes()[0]);
+        assert_eq!(commands.iter().map(DrawCommand::depth).collect::<Vec<_>>(), [Some(Depth::Write), Some(Depth::Test)]);
+        assert_eq!(list.commands()[0].depth(), None);
+        assert_eq!(list.depths()[8..], [0.5, 0.0, 0.0, 0.0]);
     }
 
     #[test]

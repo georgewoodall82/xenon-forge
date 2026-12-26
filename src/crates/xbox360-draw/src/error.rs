@@ -60,6 +60,16 @@ pub enum DrawListError {
     TargetPassOpen,
     /// [`crate::draw::DrawList::begin_target`] after a frame command.
     FrameStarted,
+    /// [`crate::draw::DrawList::push_mesh`] without an open target pass.
+    MeshOutsideTarget,
+    DepthCount { depths: usize, vertex_count: usize },
+    /// A mesh with a text shadow or a radial texture.
+    MeshState,
+    /// A pose with no joints or too many.
+    JointCount { count: usize },
+    /// Vertices that are not whole triangles, or a pose the list does not
+    /// hold.
+    SkinDraw { first: u32, count: u32, pose: u32 },
 }
 
 impl fmt::Display for DrawListError {
@@ -76,6 +86,11 @@ impl fmt::Display for DrawListError {
             }
             Self::TargetPassOpen => f.write_str("a target pass is already open"),
             Self::FrameStarted => f.write_str("target passes must precede the frame commands"),
+            Self::MeshOutsideTarget => f.write_str("a mesh needs an open target pass"),
+            Self::DepthCount { depths, vertex_count } => write!(f, "{depths} depths for {vertex_count} vertices"),
+            Self::MeshState => f.write_str("a mesh takes no text shadow or radial texture"),
+            Self::JointCount { count } => write!(f, "a pose of {count} joints"),
+            Self::SkinDraw { first, count, pose } => write!(f, "a skin draw of {count} vertices from {first} in pose {pose}"),
         }
     }
 }

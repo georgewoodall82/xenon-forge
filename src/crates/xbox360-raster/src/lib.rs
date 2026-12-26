@@ -16,6 +16,7 @@ extern crate std;
 pub mod error;
 
 mod blend;
+mod mesh;
 mod raster;
 mod shade;
 mod target;
@@ -31,6 +32,7 @@ use core::num::NonZeroU32;
 // through these crate paths.
 use xbox360_draw::draw;
 use xbox360_draw::image;
+use xbox360_draw::skin;
 use xbox360_draw::texture;
 
 use crate::draw::BlendMode;
@@ -46,6 +48,8 @@ use crate::draw::Vertex;
 use crate::error::TextureError;
 use crate::image::AlphaMode;
 use crate::image::Image;
+use crate::skin::SkinId;
+use crate::skin::SkinVertex;
 use crate::texture::MAX_TEXTURE_DIMENSION;
 use crate::texture::TextureSlots;
 use crate::texture::TextureStore;
@@ -70,6 +74,7 @@ pub use self::target::TargetBand;
 #[derive(Debug)]
 pub struct SoftwareRenderer {
     textures: TextureSlots<Texture>,
+    skins: TextureSlots<Vec<SkinVertex>>,
 }
 
 #[derive(Debug)]
@@ -85,6 +90,8 @@ enum Texture {
         width: NonZeroU32,
         height: NonZeroU32,
         texels: Vec<Rgba8>,
+        /// A scene target: premultiplied texels, drawn with depth.
+        scene: bool,
     },
 }
 
@@ -109,6 +116,7 @@ impl SoftwareRenderer {
     pub fn new() -> Self {
         Self {
             textures: TextureSlots::new(),
+            skins: TextureSlots::new(),
         }
     }
 
@@ -130,27 +138,66 @@ impl SoftwareRenderer {
                 width,
                 height,
                 texels,
+                scene,
             }) = self.textures.get_mut(id)
             else {
                 continue;
             };
-            let (width, height) = (width.get(), height.get());
+            let (width, height, scene) = (width.get(), height.get(), *scene);
             let mut texels = mem::take(texels);
 
             texels.fill(Rgba8::TRANSPARENT);
-            let mut band = TargetBand::from_texels(&mut texels, width, height);
-            self.draw_commands(
-                list,
-                list.pass_commands(pass),
-                &mut band,
-                Destination::Target(id),
-                &mut scratch,
-            );
+            if scene {
+                self.draw_scene(list, list.pass_commands(pass), id, &mut texels, width, height, &mut scratch);
+            } else {
+                let mut band = TargetBand::from_texels(&mut texels, width, height);
+                self.draw_commands(
+                    list,
+                    list.pass_commands(pass),
+                    &mut band,
+                    Destination::Target(id),
+                    &mut scratch,
+                );
+            }
 
             let Some(Texture::Target { texels: slot, .. }) = self.textures.get_mut(id) else {
                 unreachable!("drawing a pass leaves the texture store unchanged");
             };
             *slot = texels;
+        }
+    }
+
+    /// Draws the commands of a scene target's pass: meshes with depth, flat
+    /// commands as on the frame.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_scene(
+        &self,
+        list: &DrawList,
+        commands: &[DrawCommand],
+        id: TextureId,
+        texels: &mut [Rgba8],
+        width: u32,
+        height: u32,
+        scratch: &mut Scratch,
+    ) {
+        let mut depths = vec![1.0f32; texels.len()];
+        for command in commands {
+            let texture = match command.texture() {
+                Some(sampled) if sampled == id => continue,
+                Some(sampled) => match self.sampled_texture(sampled) {
+                    Some(texture) => Some(texture),
+                    None => continue,
+                },
+                None => None,
+            };
+            if command.depth().is_some() {
+                let surface = mesh::Surface { texels, depths: &mut depths, width, height };
+                let skin = command.skin().and_then(|draw| self.skins.get(draw.skin.0));
+                mesh::draw(list, command, texture, skin.map_or(&[], Vec::as_slice), surface);
+            } else {
+                let mut band = TargetBand::from_texels(texels, width, height);
+                self.draw_commands(list, core::slice::from_ref(command), &mut band, Destination::Frame, scratch);
+            }
         }
     }
 
@@ -201,6 +248,10 @@ impl SoftwareRenderer {
             Destination::Target(_) => ColorEncoding::Straight,
         };
         for command in commands {
+            // Meshes are drawn into scene targets only.
+            if command.depth().is_some() {
+                continue;
+            }
             let window = command
                 .clip()
                 .map_or(band_rect, |clip| clip.intersect(band_rect));
@@ -295,11 +346,12 @@ impl SoftwareRenderer {
                 width,
                 height,
                 texels,
+                scene,
             } => TextureRef {
                 pixels: texels,
                 width: width.get(),
                 height: height.get(),
-                encoding: ColorEncoding::Straight,
+                encoding: if *scene { ColorEncoding::Premultiplied } else { ColorEncoding::Straight },
             },
         };
 
@@ -384,6 +436,48 @@ impl TextureStore for SoftwareRenderer {
         width: NonZeroU32,
         height: NonZeroU32,
     ) -> Result<TextureId, TextureError> {
+        self.insert_target(width, height, false)
+    }
+
+    fn create_scene_target(
+        &mut self,
+        width: NonZeroU32,
+        height: NonZeroU32,
+    ) -> Result<TextureId, TextureError> {
+        self.insert_target(width, height, true)
+    }
+
+    fn destroy_texture(&mut self, id: TextureId) -> Result<(), TextureError> {
+        self.textures
+            .remove(id)
+            .ok_or(TextureError::UnknownTexture { id })?;
+
+        Ok(())
+    }
+
+    fn create_skin(&mut self, vertices: &[SkinVertex]) -> Result<SkinId, TextureError> {
+        self.keep_skin(vertices)
+    }
+
+    fn destroy_skin(&mut self, id: SkinId) -> Result<(), TextureError> {
+        self.skins
+            .remove(id.0)
+            .map(drop)
+            .ok_or(TextureError::UnknownTexture { id: id.0 })
+    }
+}
+
+impl SoftwareRenderer {
+    fn keep_skin(&mut self, vertices: &[SkinVertex]) -> Result<SkinId, TextureError> {
+        self.skins.insert(vertices.to_vec()).map(SkinId)
+    }
+
+    fn insert_target(
+        &mut self,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        scene: bool,
+    ) -> Result<TextureId, TextureError> {
         if width.get() > MAX_TEXTURE_DIMENSION || height.get() > MAX_TEXTURE_DIMENSION {
             return Err(TextureError::TooLarge {
                 width: width.get(),
@@ -399,15 +493,8 @@ impl TextureStore for SoftwareRenderer {
             width,
             height,
             texels,
+            scene,
         })
-    }
-
-    fn destroy_texture(&mut self, id: TextureId) -> Result<(), TextureError> {
-        self.textures
-            .remove(id)
-            .ok_or(TextureError::UnknownTexture { id })?;
-
-        Ok(())
     }
 }
 

@@ -78,7 +78,7 @@ impl Blend {
     }
 
     #[inline(always)]
-    fn pixel(self, dst: Rgba8, src: Rgba8) -> Rgba8 {
+    pub fn pixel(self, dst: Rgba8, src: Rgba8) -> Rgba8 {
         let source = if self.squares_alpha {
             let alpha = u32::from(mul_div_255(src.alpha(), src.alpha()));
             Rgba8((src.0 & !ALPHA_BITS) | alpha << ALPHA_SHIFT)

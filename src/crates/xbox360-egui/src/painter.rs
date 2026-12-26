@@ -205,6 +205,8 @@ mod tests {
 
     use std::vec::Vec;
 
+    use xbox360_draw::skin::SkinId;
+    use xbox360_draw::skin::SkinVertex;
     use xbox360_draw::texture::TextureSlots;
 
     use super::*;
@@ -230,8 +232,23 @@ mod tests {
             })?;
             self.slots.insert(image)
         }
+
+        fn create_scene_target(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<TextureId, TextureError> {
+            let pixels = std::vec![Rgba8::TRANSPARENT; width.get() as usize * height.get() as usize];
+            let image = Image::new_straight(width, height, pixels).map_err(|error| match error {
+                ImageLayoutError::TooLarge { width, height, max } => TextureError::TooLarge { width, height, max },
+                ImageLayoutError::PixelCount { .. } => unreachable!("the pixel count matches the size"),
+            })?;
+            self.slots.insert(image)
+        }
         fn destroy_texture(&mut self, id: TextureId) -> Result<(), TextureError> {
             self.slots.remove(id).map(drop).ok_or(TextureError::UnknownTexture { id })
+        }
+        fn create_skin(&mut self, _: &[SkinVertex]) -> Result<SkinId, TextureError> {
+            unimplemented!("egui draws no skins")
+        }
+        fn destroy_skin(&mut self, _: SkinId) -> Result<(), TextureError> {
+            unimplemented!("egui draws no skins")
         }
     }
 

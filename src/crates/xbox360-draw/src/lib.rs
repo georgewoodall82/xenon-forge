@@ -13,4 +13,5 @@ extern crate std;
 pub mod draw;
 pub mod error;
 pub mod image;
+pub mod skin;
 pub mod texture;

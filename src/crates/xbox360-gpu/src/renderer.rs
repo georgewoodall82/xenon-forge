@@ -6,6 +6,7 @@ use xbox360_draw::draw::AddressMode;
 use xbox360_draw::draw::BlendMode;
 use xbox360_draw::draw::ClipRect;
 use xbox360_draw::draw::ColorWriteMask;
+use xbox360_draw::draw::Depth;
 use xbox360_draw::draw::DrawCommand;
 use xbox360_draw::draw::DrawList;
 use xbox360_draw::draw::Filter;
@@ -17,6 +18,9 @@ use xbox360_draw::draw::Vertex;
 use xbox360_draw::error::TextureError;
 use xbox360_draw::image::AlphaMode;
 use xbox360_draw::image::Image;
+use xbox360_draw::skin::Pose;
+use xbox360_draw::skin::SkinId;
+use xbox360_draw::skin::SkinVertex;
 use xbox360_draw::texture::MAX_TEXTURE_DIMENSION;
 use xbox360_draw::texture::TextureSlots;
 use xbox360_draw::texture::TextureStore;
@@ -34,8 +38,8 @@ use crate::shader::ShadowOutput;
 use crate::shader::TexelConversion;
 
 /// Bytes of each of the two vertex arenas. Triangles are expanded to three
-/// vertices of 20 bytes, so one arena holds about 52000 triangles.
-const ARENA_BYTES: u32 = 0x0010_0000 * 3;
+/// vertices of 24 bytes, so one arena holds about 58000 triangles.
+const ARENA_BYTES: u32 = 0x0010_0000 * 4;
 
 /// Texture rows are padded to the fetch constant's pitch unit.
 const PITCH_TEXELS: u32 = 32;
@@ -190,6 +194,12 @@ mod value {
     pub const ALPHA_REFERENCE: u32 = 0;
     /// Depth and stencil test off.
     pub const DEPTH_CONTROL_2D: u32 = 0x0070_0730;
+    /// Depth test on, passing what is not behind (bit 1, with the compare in
+    /// bits 4-6 as above); bit 2 writes the depth.
+    pub const DEPTH_CONTROL_TEST: u32 = DEPTH_CONTROL_2D | 1 << 1;
+    pub const DEPTH_CONTROL_WRITE: u32 = DEPTH_CONTROL_TEST | 1 << 2;
+    /// Writes the depth of every pixel: compare "always".
+    pub const DEPTH_CONTROL_CLEAR: u32 = DEPTH_CONTROL_WRITE | 7 << 4;
     /// Color control with bits 0-2 and bit 3 at the defaults of the D3D
     /// render states that write them (7 and 0). With xshell's 0x8700000E
     /// and its reference of 8/255 the GPU left out the pixels whose alpha
@@ -202,6 +212,9 @@ mod value {
     /// Program control for the vertex and pixel programs of `shader`: vertex
     /// registers r0-r2, pixel registers r0-r3, two vertex exports.
     pub const PROGRAM_CONTROL_DRAW: [u32; 3] = [0x1011_0302, 8, 0x0001_0003];
+    /// As for drawing, with the vertex program's highest register in the low
+    /// bits raised to the skin program's.
+    pub const PROGRAM_CONTROL_SKIN: [u32; 3] = [0x1011_0300 | (crate::shader::SKIN_REGISTERS - 1), 8, 0x0001_0003];
     /// Program control for the resolve's vertex program: registers r0-r2,
     /// no exports, no pixel program; and no context settings.
     pub const PROGRAM_CONTROL_RESOLVE: [u32; 2] = [0x0001_0002, 0];
@@ -374,9 +387,10 @@ enum Texels {
     },
     /// From a straight image.
     Straight { pitch: u32, buffer: PhysicalBuffer },
-    /// A render target: straight texels as a resolve writes them,
-    /// transparent black until one does.
-    Target { pitch_tiles: u32, buffer: PhysicalBuffer },
+    /// A render target: texels as a resolve writes them, transparent black
+    /// until one does. A scene target is drawn with a depth buffer and holds
+    /// premultiplied texels, another straight ones.
+    Target { pitch_tiles: u32, buffer: PhysicalBuffer, scene: bool },
 }
 
 /// How texels are laid out in memory.
@@ -413,7 +427,7 @@ impl Texture {
         Ok(Self { width, height, texels })
     }
 
-    fn target(width: NonZeroU32, height: NonZeroU32) -> Result<Self, TextureError> {
+    fn target(width: NonZeroU32, height: NonZeroU32, scene: bool) -> Result<Self, TextureError> {
         let (width, height) = (width.get(), height.get());
         let too_large = TextureError::TooLarge { width, height, max: MAX_TEXTURE_DIMENSION };
         if width > MAX_TEXTURE_DIMENSION || height > MAX_TEXTURE_DIMENSION {
@@ -421,11 +435,16 @@ impl Texture {
         }
 
         let pitch_tiles = width.div_ceil(TILE_EDGE);
+        // A scene is drawn in one piece, with its depth after its color.
+        let whole = Surface { width: pitch_tiles * TILE_EDGE, height: height.next_multiple_of(TILE_EDGE), depth: scene };
+        if scene && whole.edram_tiles() > EDRAM_TILES {
+            return Err(too_large);
+        }
         let bytes = pitch_tiles * height.div_ceil(TILE_EDGE) * TILE_BYTES;
         let mut buffer = PhysicalBuffer::new(bytes, Caching::WriteCombined).ok_or(too_large)?;
         buffer.words().fill(0);
 
-        Ok(Self { width, height, texels: Texels::Target { pitch_tiles, buffer } })
+        Ok(Self { width, height, texels: Texels::Target { pitch_tiles, buffer, scene } })
     }
 
     fn is_target(&self) -> bool {
@@ -433,13 +452,13 @@ impl Texture {
     }
 
     fn target_layout(&self) -> Option<TargetLayout> {
-        let Texels::Target { pitch_tiles, buffer } = &self.texels else {
+        let Texels::Target { pitch_tiles, buffer, scene } = &self.texels else {
             return None;
         };
 
         let width = *pitch_tiles * TILE_EDGE;
         let height = self.height.next_multiple_of(TILE_EDGE);
-        Some(TargetLayout { width, height, pitch_tiles: *pitch_tiles, address: buffer.physical().0 })
+        Some(TargetLayout { width, height, pitch_tiles: *pitch_tiles, address: buffer.physical().0, scene: *scene })
     }
 
     /// Straight texels are filtered first and premultiplied by the pixel
@@ -457,7 +476,10 @@ impl Texture {
                 (buffer, TexelLayout::Linear { pitch: *pitch }, TexelConversion::Unchanged)
             }
             Texels::Straight { pitch, buffer } => (&*buffer, TexelLayout::Linear { pitch: *pitch }, straight_conversion),
-            Texels::Target { pitch_tiles, buffer } => (&*buffer, TexelLayout::Tiled { pitch_tiles: *pitch_tiles }, straight_conversion),
+            Texels::Target { pitch_tiles, buffer, scene } => {
+                let conversion = if *scene { TexelConversion::Unchanged } else { straight_conversion };
+                (&*buffer, TexelLayout::Tiled { pitch_tiles: *pitch_tiles }, conversion)
+            }
         };
 
         Ok(TextureSource { address: buffer.physical().0, layout, conversion })
@@ -472,7 +494,7 @@ impl Texture {
             Texels::Straight { pitch, buffer } => {
                 (&*buffer, TexelLayout::Linear { pitch: *pitch })
             }
-            Texels::Target { pitch_tiles, buffer } => {
+            Texels::Target { pitch_tiles, buffer, .. } => {
                 (&*buffer, TexelLayout::Tiled { pitch_tiles: *pitch_tiles })
             }
         };
@@ -559,13 +581,14 @@ struct Arena<'a> {
 }
 
 impl Arena<'_> {
-    fn push(&mut self, vertex: &Vertex) {
+    fn push(&mut self, vertex: &Vertex, depth: f32) {
         let words = &mut self.words[self.written..self.written + shader::VERTEX_DWORDS as usize];
         words[0] = vertex.position[0].to_bits();
         words[1] = vertex.position[1].to_bits();
-        words[2] = vertex.uv[0].to_bits();
-        words[3] = vertex.uv[1].to_bits();
-        words[4] = vertex.color.0;
+        words[2] = depth.to_bits();
+        words[3] = vertex.uv[0].to_bits();
+        words[4] = vertex.uv[1].to_bits();
+        words[5] = vertex.color.0;
         self.written += shader::VERTEX_DWORDS as usize;
     }
 
@@ -646,9 +669,99 @@ struct ShadowPrograms {
     straight: Vec<u32>,
 }
 
+/// Unused vertices ahead of a skin's own. The GPU reuses transformed vertices
+/// by index, so a skin's indices start past those of the clear drawn before
+/// it.
+const SKIN_PAD: u32 = 64;
+/// Most vertices of a skin.
+const MAX_SKIN_VERTICES: u32 = 1 << 20;
+
+/// The vertices of a skin in GPU memory, behind [`SKIN_PAD`] unused ones.
+struct SkinMesh {
+    buffer: PhysicalBuffer,
+    vertices: u32,
+}
+
+impl SkinMesh {
+    fn new(vertices: &[SkinVertex]) -> Result<Self, TextureError> {
+        let count = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
+        let too_large = TextureError::TooLarge { width: count, height: 1, max: MAX_SKIN_VERTICES };
+        if count > MAX_SKIN_VERTICES {
+            return Err(too_large);
+        }
+        let stride = shader::SKIN_VERTEX_DWORDS as usize;
+        let bytes = ((SKIN_PAD + count) as usize * stride * 4).next_multiple_of(PAGE_BYTES as usize) as u32;
+        let mut buffer = PhysicalBuffer::new(bytes, Caching::WriteCombined).ok_or(too_large)?;
+        let words = buffer.words();
+        words.fill(0);
+        for (words, vertex) in words[SKIN_PAD as usize * stride..].chunks_exact_mut(stride).zip(vertices) {
+            let floats = vertex.position.iter().chain(&vertex.normal).chain(&vertex.uv);
+            for (word, value) in words.iter_mut().zip(floats) {
+                *word = value.to_bits();
+            }
+            words[8] = vertex.color.0;
+            // The program counts joints from 1; entry 0 of a pose holds its
+            // parameters, which an unused influence must not read.
+            let joints = core::array::from_fn(|i| if vertex.weights[i] == 0 { 1 } else { vertex.joints[i].saturating_add(1) });
+            words[9] = u32::from_le_bytes(joints);
+            words[10] = u32::from_le_bytes(vertex.weights);
+        }
+        Ok(Self { buffer, vertices: count })
+    }
+
+    fn dwords(&self) -> u32 {
+        (SKIN_PAD + self.vertices) * shader::SKIN_VERTEX_DWORDS
+    }
+}
+
+/// Where a pose is in the frame's arena.
+#[derive(Clone, Copy)]
+struct PoseBlock {
+    address: u32,
+    dwords: u32,
+}
+
+/// The dwords a pose takes in the arena.
+fn pose_dwords(pose: &Pose) -> usize {
+    (pose.joints.len() + 1) * shader::POSE_ENTRY_DWORDS as usize
+}
+
+/// Writes `pose` as the skin program reads it.
+fn write_pose(words: &mut [u32], pose: &Pose) {
+    let light = pose.lighting;
+    let parameters = [
+        pose.center[0],
+        pose.center[1],
+        pose.near_depth,
+        light.rim,
+        light.direction[0],
+        light.direction[1],
+        light.direction[2],
+        light.ambient,
+        pose.normal_scale[0],
+        pose.normal_scale[1],
+        pose.normal_scale[2],
+        light.diffuse,
+    ];
+    let joints = pose.joints.iter().flatten().flatten();
+    for (word, value) in words.iter_mut().zip(parameters.iter().chain(joints)) {
+        *word = value.to_bits();
+    }
+}
+
+/// Where a draw's vertices are.
+#[derive(Clone, Copy)]
+enum VertexSource {
+    /// Vertices of the frame's arena, from `first`.
+    Arena { address: u32, first: usize },
+    /// Vertices of a skin, from `first` past its padding, posed.
+    Skin { address: u32, dwords: u32, first: u32, pose: PoseBlock },
+}
+
 /// GPU renderer and texture store.
 pub struct Gpu {
     textures: TextureSlots<Texture>,
+    skins: TextureSlots<SkinMesh>,
     arenas: [PhysicalBuffer; 2],
     frame: usize,
     /// Texture memory changed since the last frame: the GPU's caches must
@@ -657,11 +770,14 @@ pub struct Gpu {
     /// Textures replaced or destroyed, with the number of frames submitted
     /// when they were retired; frames up to then may still sample them.
     retired: Vec<(usize, Texture)>,
+    /// Skins destroyed, kept as textures are.
+    retired_skins: Vec<(usize, SkinMesh)>,
     /// The programs the GPU holds, valid for the display's shader epoch, so
     /// that unchanged programs are not loaded again.
     loaded: Option<LoadedPrograms>,
     owner: ShaderOwner,
     vertex_program: Vec<u32>,
+    skin_program: Vec<u32>,
     resolve_program: Vec<u32>,
     textured_programs: ConversionPrograms,
     radial_programs: ConversionPrograms,
@@ -680,13 +796,16 @@ impl Gpu {
         let arena = || PhysicalBuffer::new(ARENA_BYTES, Caching::WriteCombined).ok_or(GpuError::OutOfMemory);
         Ok(Self {
             textures: TextureSlots::new(),
+            skins: TextureSlots::new(),
             arenas: [arena()?, arena()?],
             frame: 0,
             textures_changed: false,
             retired: Vec::new(),
+            retired_skins: Vec::new(),
             loaded: None,
             owner: ShaderOwner::new(),
             vertex_program: shader::vertex_program(),
+            skin_program: shader::skin_vertex_program(),
             resolve_program: shader::resolve_vertex_program(),
             textured_programs: ConversionPrograms::new(shader::textured_pixel_program),
             radial_programs: ConversionPrograms::new(shader::radial_pixel_program),
@@ -726,7 +845,8 @@ impl Gpu {
                 needed += target.bands() as usize * (vertices_of(list.pass_commands(pass)) + surface_vertices);
             }
         }
-        if needed * shader::VERTEX_DWORDS as usize * 4 > ARENA_BYTES as usize {
+        let pose_words: usize = list.poses().iter().map(pose_dwords).sum();
+        if (needed * shader::VERTEX_DWORDS as usize + pose_words) * 4 > ARENA_BYTES as usize {
             return Err(GpuError::TooManyTriangles { triangles: needed / 3 });
         }
 
@@ -736,13 +856,28 @@ impl Gpu {
         // finished: retired textures and the arena of two frames ago are free.
         let submitted = self.frame;
         self.retired.retain(|(retired_at, _)| *retired_at > submitted);
+        self.retired_skins.retain(|(retired_at, _)| *retired_at > submitted);
         let arena = &mut self.arenas[self.frame % 2];
         self.frame += 1;
         let arena_address = arena.physical().0;
-        let mut vertices = Arena { words: arena.words(), written: 0 };
+        // Poses go at the far end, so that the vertices keep their indices.
+        let words = arena.words();
+        let poses_at = words.len() - pose_words;
+        let (words, mut pose_space) = words.split_at_mut(poses_at);
+        let mut pose_address = arena_address + poses_at as u32 * 4;
+        let mut poses = Vec::with_capacity(list.poses().len());
+        for pose in list.poses() {
+            let length = pose_dwords(pose);
+            let (block, rest) = pose_space.split_at_mut(length);
+            write_pose(block, pose);
+            poses.push(PoseBlock { address: pose_address, dwords: length as u32 });
+            pose_address += length as u32 * 4;
+            pose_space = rest;
+        }
+        let mut vertices = Arena { words, written: 0 };
 
         let commands = &mut Commands { ring };
-        let frame = Surface { width: back.size.width, height: back.size.height };
+        let frame = Surface { width: back.size.width, height: back.size.height, depth: false };
         surface_state(commands, frame);
         // This arena held the frame before last, which the vertex cache may
         // still hold some of.
@@ -766,9 +901,19 @@ impl Gpu {
             shadow: &self.shadow_programs,
             vertex: &self.vertex_program,
             resolve: &self.resolve_program,
+            skin: &self.skin_program,
         };
         commands.registers(register::PROGRAM_CONTROL, &value::PROGRAM_CONTROL_DRAW);
-        let mut pass = PassContext { commands, programs: &mut programs, textures: &mut self.textures, vertices: &mut vertices, arena: arena_address, list };
+        let mut pass = PassContext {
+            commands,
+            programs: &mut programs,
+            textures: &mut self.textures,
+            skins: &self.skins,
+            poses: &poses,
+            vertices: &mut vertices,
+            arena: arena_address,
+            list,
+        };
 
         let mut drew_target = false;
         for target_pass in list.target_passes() {
@@ -780,10 +925,12 @@ impl Gpu {
             let band_height = target.band_height();
             let mut top = 0;
             while top < target.height {
-                let surface = Surface { width: target.width, height: band_height.min(target.height - top) };
+                let surface = Surface { width: target.width, height: band_height.min(target.height - top), depth: target.scene };
                 pass.begin_surface(surface);
                 pass.clear(surface, Rgba8::TRANSPARENT);
-                pass.draw_commands(list.pass_commands(target_pass), Some(id), Destination::Target, top, surface);
+                // A scene holds premultiplied color, as the frame does.
+                let destination = if target.scene { Destination::Frame } else { Destination::Target };
+                pass.draw_commands(list.pass_commands(target_pass), Some(id), destination, top, surface);
                 let destination = ResolveDestination {
                     address: target.address + top / TILE_EDGE * target.pitch_tiles * TILE_BYTES,
                     pitch: target.pitch_tiles * TILE_EDGE,
@@ -817,9 +964,26 @@ impl Gpu {
 struct Surface {
     width: u32,
     height: u32,
+    /// Has a depth buffer behind its color.
+    depth: bool,
 }
 
 impl Surface {
+    /// EDRAM tiles of the color buffer, which the depth buffer follows.
+    fn color_tiles(self) -> u32 {
+        self.width.div_ceil(EDRAM_TILE_WIDTH) * self.height.div_ceil(EDRAM_TILE_HEIGHT)
+    }
+
+    fn edram_tiles(self) -> u32 {
+        self.color_tiles() * if self.depth { 2 } else { 1 }
+    }
+
+    /// Depth info register (0x2002): the base in tiles in bits 0-11, format
+    /// 24:8 fixed point (0) in bit 16.
+    fn depth_info(self) -> u32 {
+        if self.depth { self.color_tiles() } else { 0 }
+    }
+
     /// Bottom right corner (exclusive) as the scissor registers take it.
     fn corner(self) -> u32 {
         self.height << 16 | self.width
@@ -844,12 +1008,17 @@ struct TargetLayout {
     height: u32,
     pitch_tiles: u32,
     address: u32,
+    scene: bool,
 }
 
 impl TargetLayout {
     /// Rows of one EDRAM surface: the most whole tile rows whose EDRAM
     /// tiles fit the EDRAM. A taller target is drawn in bands.
     fn band_height(self) -> u32 {
+        // Checked to fit when it was made.
+        if self.scene {
+            return self.height;
+        }
         let tiles_per_row_group = self.width.div_ceil(EDRAM_TILE_WIDTH);
         let rows = EDRAM_TILES / tiles_per_row_group * EDRAM_TILE_HEIGHT;
         (rows / TILE_EDGE * TILE_EDGE).max(TILE_EDGE)
@@ -865,6 +1034,8 @@ struct PassContext<'a, 'r, 'p> {
     commands: &'a mut Commands<'r>,
     programs: &'a mut Programs<'p>,
     textures: &'a mut TextureSlots<Texture>,
+    skins: &'a TextureSlots<SkinMesh>,
+    poses: &'a [PoseBlock],
     vertices: &'a mut Arena<'a>,
     arena: u32,
     list: &'a DrawList,
@@ -884,9 +1055,12 @@ impl PassContext<'_, '_, '_> {
         let first = self.vertices.vertex_count();
         let corner = |x: f32, y: f32| Vertex { position: [x, y], uv: [0.0, 0.0], color };
         for vertex in [corner(0.0, 0.0), corner(width, 0.0), corner(width, height), corner(0.0, 0.0), corner(width, height), corner(0.0, height)] {
-            self.vertices.push(&vertex);
+            // As far away as depth goes.
+            self.vertices.push(&vertex, 1.0);
         }
-        draw(self.commands, self.programs, PixelProgram::Color, self.arena, first, CLEAR_VERTICES, BLEND_REPLACE, ColorWriteMask::ALL, None, surface.corner());
+        let depth = if surface.depth { value::DEPTH_CONTROL_CLEAR } else { value::DEPTH_CONTROL_2D };
+        let vertices = VertexSource::Arena { address: self.arena, first };
+        draw(self.commands, self.programs, PixelProgram::Color, vertices, CLEAR_VERTICES, BLEND_REPLACE, ColorWriteMask::ALL, depth, None, surface.corner());
     }
 
     /// Draws `draw_commands` moved up by `top` rows. A command sampling
@@ -894,7 +1068,16 @@ impl PassContext<'_, '_, '_> {
     fn draw_commands(&mut self, draw_commands: &[DrawCommand], skip: Option<TextureId>, destination: Destination, top: u32, surface: Surface) {
         let source = self.list.vertices();
         let shift = top as f32;
+        // Whether the skin program is in place of the vertex program.
+        let mut skinning = false;
         for command in draw_commands {
+            let depth = match command.depth() {
+                None => value::DEPTH_CONTROL_2D,
+                // Meshes are drawn into scene targets only.
+                Some(_) if !surface.depth => continue,
+                Some(Depth::Write) => value::DEPTH_CONTROL_WRITE,
+                Some(Depth::Test) => value::DEPTH_CONTROL_TEST,
+            };
             // Radial mapping measures from the center of the texture
             // coordinates, which the program expects at the origin.
             let center = match command.sampler().mapping {
@@ -957,21 +1140,57 @@ impl PassContext<'_, '_, '_> {
                 }
             };
 
-            let first = self.vertices.vertex_count();
-            for triangle in self.list.command_triangles(command) {
-                for &index in triangle {
-                    let vertex = source[index as usize];
-                    self.vertices.push(&Vertex {
-                        position: [vertex.position[0], vertex.position[1] - shift],
-                        uv: [vertex.uv[0] - center[0], vertex.uv[1] - center[1]],
-                        ..vertex
-                    });
+            let (vertices, count) = match command.skin() {
+                Some(skin) => {
+                    let (Some(mesh), Some(&pose)) = (self.skins.get(skin.skin.0), self.poses.get(skin.pose as usize)) else {
+                        continue;
+                    };
+                    if skin.first + skin.count > mesh.vertices {
+                        continue;
+                    }
+                    let address = mesh.buffer.physical().0;
+                    if !skinning {
+                        self.commands.shader(ShaderKind::Vertex, self.programs.skin);
+                        self.commands.registers(register::PROGRAM_CONTROL, &value::PROGRAM_CONTROL_SKIN);
+                        // The memory may have held something else.
+                        fetch_cache_flush(self.commands, address, mesh.dwords() * 4);
+                        skinning = true;
+                    }
+                    let first = SKIN_PAD + skin.first;
+                    (VertexSource::Skin { address, dwords: mesh.dwords(), first, pose }, skin.count as usize)
                 }
-            }
-            let count = self.vertices.vertex_count() - first;
+                None => {
+                    if skinning {
+                        self.end_skinning();
+                        skinning = false;
+                    }
+                    let first = self.vertices.vertex_count();
+                    for triangle in self.list.command_triangles(command) {
+                        for &index in triangle {
+                            let vertex = source[index as usize];
+                            let moved = Vertex {
+                                position: [vertex.position[0], vertex.position[1] - shift],
+                                uv: [vertex.uv[0] - center[0], vertex.uv[1] - center[1]],
+                                ..vertex
+                            };
+                            self.vertices.push(&moved, self.list.depths()[index as usize]);
+                        }
+                    }
+                    (VertexSource::Arena { address: self.arena, first }, self.vertices.vertex_count() - first)
+                }
+            };
             let clip = command.clip().map(|clip| ClipRect { top: clip.top - top as i32, bottom: clip.bottom - top as i32, ..clip });
-            draw(self.commands, self.programs, pixel, self.arena, first, count, blend(mode, destination), command.color_write(), clip, surface.corner());
+            draw(self.commands, self.programs, pixel, vertices, count, blend(mode, destination), command.color_write(), depth, clip, surface.corner());
         }
+        if skinning {
+            self.end_skinning();
+        }
+    }
+
+    /// Puts the vertex program for flat and mesh draws back.
+    fn end_skinning(&mut self) {
+        self.commands.shader(ShaderKind::Vertex, self.programs.vertex);
+        self.commands.registers(register::PROGRAM_CONTROL, &value::PROGRAM_CONTROL_DRAW);
     }
 
     /// Copies `surface` to `destination`.
@@ -989,7 +1208,7 @@ fn surface_state(commands: &mut Commands, surface: Surface) {
     commands.registers(register::WINDOW_OFFSET, &[0, 0, surface.corner()]);
     commands.registers(register::MISC_05C8, &[value::MISC_05C8]);
     commands.registers(register::MISC_0F01, &[value::MISC_0F01]);
-    commands.registers(register::SURFACE, &[surface_info(surface.width), 0, 0]);
+    commands.registers(register::SURFACE, &[surface_info(surface.width), 0, surface.depth_info()]);
     commands.registers(register::MISC_2100, &[value::MISC_2100_DRAW, 0, 0]);
     commands.registers(register::COLOR_MASK, &[u32::from(ColorWriteMask::ALL.bits())]);
     commands.registers(register::STENCIL_210D, &[value::STENCIL_210D, value::ALPHA_REFERENCE]);
@@ -1030,6 +1249,7 @@ struct Programs<'p> {
     loaded: Option<PixelProgram>,
     vertex: &'p [u32],
     resolve: &'p [u32],
+    skin: &'p [u32],
     color: &'p [u32],
     textured: &'p ConversionPrograms,
     radial: &'p ConversionPrograms,
@@ -1053,22 +1273,33 @@ impl Programs<'_> {
     }
 }
 
-/// Writes the vertex fetch constant and the index offset that make the
-/// arena's vertices `first..` the draw's vertices 0... All draws of a frame
-/// fetch from the arena base and are told apart by the index offset: the
-/// GPU reuses transformed vertices by index, so draws whose fetch constant
-/// moves the base while their indices restart at 0 drew the vertices of an
-/// earlier draw.
-fn vertex_source(commands: &mut Commands, arena: u32, first: usize, count: usize) {
-    let dwords = (first + count) as u32 * shader::VERTEX_DWORDS;
+/// Writes the vertex fetch constants and the index offset that make the
+/// source's vertices the draw's vertices 0... All draws of a frame fetch from
+/// the arena base and are told apart by the index offset: the GPU reuses
+/// transformed vertices by index, so draws whose fetch constant moves the
+/// base while their indices restart at 0 drew the vertices of an earlier
+/// draw.
+fn vertex_source(commands: &mut Commands, source: VertexSource, count: usize) {
     let constant = shader::VERTEX_FETCH_CONSTANT;
-    // Three vertex fetch constants share a slot of six dwords; the first two
-    // of the slot are unused and hold the value D3D leaves there.
+    // Three vertex fetch constants share a slot of six dwords; unused ones
+    // hold the value D3D leaves there.
     let slot = register::FETCH_CONSTANTS + (constant / 3 * 6) as u16;
     let [unused0, unused1] = value::UNUSED_VERTEX_FETCH;
-    commands.registers(slot, &[unused0, unused1, unused0, unused1, arena | fetch::TYPE_VERTEX, vertex_fetch_size(dwords)]);
+    let (first, values) = match source {
+        VertexSource::Arena { address, first } => {
+            let dwords = (first + count) as u32 * shader::VERTEX_DWORDS;
+            (first as u32, [unused0, unused1, unused0, unused1, address | fetch::TYPE_VERTEX, vertex_fetch_size(dwords)])
+        }
+        VertexSource::Skin { address, dwords, first, pose } => {
+            // The pose's constant is the second of the slot.
+            const _: () = assert!(shader::POSE_FETCH_CONSTANT / 3 == shader::VERTEX_FETCH_CONSTANT / 3 && shader::POSE_FETCH_CONSTANT % 3 == 1);
+            let pose_fetch = [pose.address | fetch::TYPE_VERTEX, vertex_fetch_size(pose.dwords)];
+            (first, [unused0, unused1, pose_fetch[0], pose_fetch[1], address | fetch::TYPE_VERTEX, vertex_fetch_size(dwords)])
+        }
+    };
+    commands.registers(slot, &values);
     commands.registers(register::CONSTANTS_5000, &value::CONSTANTS_5000_DRAW);
-    commands.registers(register::INDEX_OFFSET, &[first as u32]);
+    commands.registers(register::INDEX_OFFSET, &[first]);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1076,11 +1307,11 @@ fn draw(
     commands: &mut Commands,
     programs: &mut Programs,
     pixel: PixelProgram,
-    arena: u32,
-    first: usize,
+    vertices: VertexSource,
     count: usize,
     blend_value: u32,
     color_write: ColorWriteMask,
+    depth_control: u32,
     clip: Option<ClipRect>,
     full: u32,
 ) {
@@ -1088,6 +1319,7 @@ fn draw(
         return;
     }
     programs.select(commands, pixel);
+    commands.registers(register::DEPTH_CONTROL, &[depth_control]);
     commands.registers(register::BLEND_CONTROL, &[blend_value]);
     // D3D's COLORWRITEENABLE setter (0x92125008) stores the state's bits
     // unchanged as bits 0-3 of this register.
@@ -1101,7 +1333,7 @@ fn draw(
         None => (0, full),
     };
     commands.registers(register::WINDOW_SCISSOR, &[top_left, bottom_right]);
-    vertex_source(commands, arena, first, count);
+    vertex_source(commands, vertices, count);
     commands.packet(opcode::DRAW, &[0, draw_control(count as u32, Primitive::TriangleList)]);
 }
 
@@ -1174,7 +1406,13 @@ impl TextureStore for Gpu {
     }
 
     fn create_target(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<TextureId, TextureError> {
-        let texture = Texture::target(width, height)?;
+        let texture = Texture::target(width, height, false)?;
+        self.textures_changed = true;
+        self.textures.insert(texture)
+    }
+
+    fn create_scene_target(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<TextureId, TextureError> {
+        let texture = Texture::target(width, height, true)?;
         self.textures_changed = true;
         self.textures.insert(texture)
     }
@@ -1182,6 +1420,18 @@ impl TextureStore for Gpu {
     fn destroy_texture(&mut self, id: TextureId) -> Result<(), TextureError> {
         let texture = self.textures.remove(id).ok_or(TextureError::UnknownTexture { id })?;
         self.retired.push((self.frame, texture));
+        Ok(())
+    }
+
+    fn create_skin(&mut self, vertices: &[SkinVertex]) -> Result<SkinId, TextureError> {
+        let mesh = SkinMesh::new(vertices)?;
+        self.textures_changed = true;
+        self.skins.insert(mesh).map(SkinId)
+    }
+
+    fn destroy_skin(&mut self, id: SkinId) -> Result<(), TextureError> {
+        let mesh = self.skins.remove(id.0).ok_or(TextureError::UnknownTexture { id: id.0 })?;
+        self.retired_skins.push((self.frame, mesh));
         Ok(())
     }
 }

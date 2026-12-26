@@ -1556,3 +1556,51 @@ fn text_shadow_matches_the_gpu_example() {
         ]
     );
 }
+
+/// A skin halfway between a joint that stays and one that moves lands halfway,
+/// lit by the lamp it is turned to.
+#[test]
+fn a_skin_is_posed_by_the_blend_of_its_joints() {
+    use crate::draw::{Depth, SkinDraw};
+    use crate::skin::{Lighting, Pose};
+
+    let size = NonZeroU32::new(32).unwrap();
+    let mut renderer = SoftwareRenderer::new();
+    let target = renderer.create_scene_target(size, size).unwrap();
+    let corner = |x, y| SkinVertex {
+        position: [x, y, 0.0],
+        normal: [0.0, 0.0, -1.0],
+        uv: [0.0; 2],
+        color: Rgba8::new(200, 100, 0, 255),
+        joints: [0, 1, 0, 0],
+        weights: [128, 127, 0, 0],
+    };
+    let skin = renderer.create_skin(&[corner(0.0, 0.0), corner(8.0, 0.0), corner(0.0, 8.0)]).unwrap();
+    // Across and down as they are, two away; the second joint is 16 further
+    // across.
+    let still = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 2.0]];
+    let mut moved = still;
+    moved[0][3] = 32.0;
+
+    let mut list = DrawList::new();
+    let pose = list
+        .add_pose(Pose {
+            joints: vec![still, moved],
+            center: [1.0, 1.0],
+            near_depth: 1.0,
+            normal_scale: [1.0; 3],
+            lighting: Lighting { direction: [0.0, 0.0, 1.0], ambient: 0.25, diffuse: 0.25, rim: 1.0 },
+        })
+        .unwrap();
+    list.begin_target(target).unwrap();
+    list.push_skin(DrawState::default(), Depth::Write, SkinDraw { skin, first: 0, count: 3, pose }).unwrap();
+    list.end_target();
+    renderer.render_target_passes(&list);
+
+    let Some(Texture::Target { texels, .. }) = renderer.textures.get(target) else { unreachable!() };
+    let at = |x: usize, y: usize| texels[y * 32 + x];
+    // (x * 0.5 + 8 + 1, y * 0.5 + 1): from (9, 1) to (13, 1) and (9, 5).
+    assert_eq!(at(9, 1), Rgba8::new(100, 50, 0, 255));
+    assert_eq!(at(8, 1), Rgba8::TRANSPARENT);
+    assert_eq!(at(13, 2), Rgba8::TRANSPARENT);
+}

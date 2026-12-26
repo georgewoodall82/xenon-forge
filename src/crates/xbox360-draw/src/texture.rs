@@ -7,6 +7,8 @@ use crate::error::ImageLayoutError;
 use crate::error::TextureError;
 use crate::image::AlphaMode;
 use crate::image::Image;
+use crate::skin::SkinId;
+use crate::skin::SkinVertex;
 
 /// Largest texture width or height of every backend; the Xenos limit.
 pub const MAX_TEXTURE_DIMENSION: u32 = 8192;
@@ -80,7 +82,20 @@ pub trait TextureStore {
     /// color for the others.
     fn create_target(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<TextureId, TextureError>;
 
+    /// Creates a render target with a depth buffer, for 3D meshes
+    /// ([`crate::draw::DrawList::push_mesh`]). Unlike [`Self::create_target`]
+    /// its texels hold premultiplied color, and are sampled as such. Its size
+    /// is limited to what the backend can draw at once.
+    fn create_scene_target(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<TextureId, TextureError>;
+
     fn destroy_texture(&mut self, id: TextureId) -> Result<(), TextureError>;
+
+    /// Keeps the vertices of a skinned mesh, three to a triangle, for skin
+    /// draws ([`crate::draw::DrawList::push_skin`]).
+    fn create_skin(&mut self, vertices: &[SkinVertex]) -> Result<SkinId, TextureError>;
+
+    /// Destroys a skin. Draws of it then draw nothing.
+    fn destroy_skin(&mut self, id: SkinId) -> Result<(), TextureError>;
 }
 
 /// Texture id allocator and map shared by every backend, so that ids

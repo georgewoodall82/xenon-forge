@@ -32,8 +32,9 @@ const LOW_HALF: u32 = 0xffff;
 pub enum ControlFlow {
     /// Runs `count` instructions from `address`. Bit i of `fetches` marks
     /// instruction i as a fetch, bit i of `vertex_fetches` as a vertex
-    /// fetch. `end` ends the program after it.
-    Exec { address: u32, count: u32, fetches: u32, vertex_fetches: u32, end: bool },
+    /// fetch. `end` ends the program after it. `synced` holds its first
+    /// instruction until the fetches of the clauses before have arrived.
+    Exec { address: u32, count: u32, fetches: u32, vertex_fetches: u32, synced: bool, end: bool },
     /// Allocates the position export of a vertex shader.
     AllocatePosition,
     /// Allocates interpolator exports (vertex shader) or color exports
@@ -45,8 +46,9 @@ pub enum ControlFlow {
 impl ControlFlow {
     fn bits(&self) -> u64 {
         match *self {
-            Self::Exec { address, count, fetches, vertex_fetches, end } => {
-                let mut sequence = 0u32;
+            Self::Exec { address, count, fetches, vertex_fetches, synced, end } => {
+                // Two bits an instruction: a fetch, and serialize.
+                let mut sequence = if synced { 0b10u32 } else { 0 };
                 for i in 0..count {
                     if fetches & (1 << i) != 0 {
                         sequence |= 1 << (2 * i);
@@ -87,12 +89,20 @@ const SELECT_NONE: u32 = 7;
 /// Data formats of vertex fetches.
 const FORMAT_8_8_8_8: u32 = 0x06;
 const FORMAT_32_32_FLOAT: u32 = 0x25;
+const FORMAT_32_32_32_FLOAT: u32 = 0x39;
+const FORMAT_32_32_32_32_FLOAT: u32 = 0x26;
 /// Number format field: float data, or normalized unsigned bytes.
 const NUMBER_FLOAT: u32 = 3;
 const NUMBER_NORMALIZED: u32 = 0;
+const NUMBER_UNSIGNED_INTEGER: u32 = 2;
 
 struct VertexFetch {
     destination: u32,
+    /// The register and component that hold the index, for a full fetch.
+    source: (u32, u32),
+    /// Dwords to fetch ahead for a full fetch and its mini fetches, less
+    /// one, at most 7.
+    prefetch: u32,
     constant: u32,
     /// Reuses the address of the previous full fetch.
     mini: bool,
@@ -105,9 +115,9 @@ struct VertexFetch {
 
 impl VertexFetch {
     fn encode(&self) -> [u32; 3] {
-        // Bit 29 is set in the first full fetch of a program.
-        let first = if self.mini { 0 } else { 1 << 29 };
-        let word0 = (self.destination << 12) | FETCH_FLAG_19 | ((self.constant / 3) << 20) | ((self.constant % 3) << 25) | first;
+        let (register, component) = self.source;
+        let ahead = if self.mini { 0 } else { self.prefetch << 27 };
+        let word0 = (register << 5) | (self.destination << 12) | FETCH_FLAG_19 | ((self.constant / 3) << 20) | ((self.constant % 3) << 25) | ahead | (component << 30);
         let mini = if self.mini { 1 << 30 } else { 0 };
         let word1 = self.swizzle | (self.number_format << 12) | (self.format << 16) | mini;
         [word0, word1, self.stride | (self.offset << 8)]
@@ -136,6 +146,8 @@ const TEXTURE_FETCH_WORD2: u32 = 0x4000;
 const ALU_WORD0_BASE: u32 = 0xc800_0000;
 /// Bit 15 of dword 0: the destination is an export.
 const ALU_EXPORT: u32 = 1 << 15;
+/// Bits 8-13 of dword 0: the register the scalar half writes.
+const SCALAR_DESTINATION_SHIFT: u32 = 8;
 /// Bits 29-31 of dword 2: the three operands are registers.
 const ALU_SOURCES_REGISTERS: u32 = 0xe000_0000;
 
@@ -210,32 +222,32 @@ fn conversion_instructions(conversion: TexelConversion) -> u32 {
 /// to the x component of register `destination`. The vector half writes
 /// nothing.
 fn scalar(destination: u32, operation: u32, source: u32, swizzle: u32) -> [u32; 3] {
-    [operation << 26 | MASK_X << 20 | destination, swizzle, ALU_SOURCES_REGISTERS | (VECTOR_MAX << 24) | (source << 16) | (source << 8) | source]
+    [operation << 26 | MASK_X << 20 | destination << SCALAR_DESTINATION_SHIFT | destination, swizzle, ALU_SOURCES_REGISTERS | (VECTOR_MAX << 24) | (source << 16) | (source << 8) | source]
 }
 
 /// Vertex fetch constant the vertex shader reads.
 pub const VERTEX_FETCH_CONSTANT: u32 = 95;
-/// Dwords per vertex: position x, y, uv u, v, color (the `Vertex` layout).
-pub const VERTEX_DWORDS: u32 = 5;
+/// Dwords per vertex: position x, y, depth, uv u, v, color.
+pub const VERTEX_DWORDS: u32 = 6;
 
-/// Vertex shader: position (pixels) to the position export with z = 0 and
+/// Vertex shader: position (pixels) and depth to the position export with
 /// w = 1, uv to interpolator 0, color (red in the low byte) to interpolator 1.
 pub fn vertex_program() -> Vec<u32> {
     let mut program = Vec::new();
     control_flow(&mut program, &[
-        ControlFlow::Exec { address: 3, count: 3, fetches: 0b111, vertex_fetches: 0b111, end: false },
+        ControlFlow::Exec { address: 3, count: 3, fetches: 0b111, vertex_fetches: 0b111, synced: false, end: false },
         ControlFlow::AllocatePosition,
-        ControlFlow::Exec { address: 6, count: 1, fetches: 0, vertex_fetches: 0, end: false },
+        ControlFlow::Exec { address: 6, count: 1, fetches: 0, vertex_fetches: 0, synced: false, end: false },
         ControlFlow::AllocateParameters,
-        ControlFlow::Exec { address: 7, count: 2, fetches: 0, vertex_fetches: 0, end: true },
+        ControlFlow::Exec { address: 7, count: 2, fetches: 0, vertex_fetches: 0, synced: false, end: true },
         ControlFlow::Nop,
     ]);
     let fetch = |destination, mini, format, number_format, swizzle, offset| {
-        VertexFetch { destination, constant: VERTEX_FETCH_CONSTANT, mini, format, number_format, swizzle, stride: VERTEX_DWORDS, offset }.encode()
+        VertexFetch { destination, source: (0, X), prefetch: 4, constant: VERTEX_FETCH_CONSTANT, mini, format, number_format, swizzle, stride: VERTEX_DWORDS, offset }.encode()
     };
-    program.extend(fetch(2, false, FORMAT_32_32_FLOAT, NUMBER_FLOAT, swizzle(0, 1, SELECT_ZERO, SELECT_ONE), 0));
-    program.extend(fetch(1, true, FORMAT_32_32_FLOAT, NUMBER_FLOAT, swizzle(0, 1, SELECT_NONE, SELECT_NONE), 2));
-    program.extend(fetch(0, true, FORMAT_8_8_8_8, NUMBER_NORMALIZED, swizzle(0, 1, 2, 3), 4));
+    program.extend(fetch(2, false, FORMAT_32_32_32_FLOAT, NUMBER_FLOAT, swizzle(0, 1, 2, SELECT_ONE), 0));
+    program.extend(fetch(1, true, FORMAT_32_32_FLOAT, NUMBER_FLOAT, swizzle(0, 1, SELECT_NONE, SELECT_NONE), 3));
+    program.extend(fetch(0, true, FORMAT_8_8_8_8, NUMBER_NORMALIZED, swizzle(0, 1, 2, 3), 5));
     program.extend(export(EXPORT_POSITION, MASK_ALL, VECTOR_MAX, 2, 2, 0));
     program.extend(export(0, MASK_XY, VECTOR_MAX, 1, 1, SWIZZLE_XY));
     program.extend(export(1, MASK_ALL, VECTOR_MAX, 0, 0, 0));
@@ -248,13 +260,15 @@ pub fn vertex_program() -> Vec<u32> {
 pub fn resolve_vertex_program() -> Vec<u32> {
     let mut program = Vec::new();
     control_flow(&mut program, &[
-        ControlFlow::Exec { address: 2, count: 1, fetches: 1, vertex_fetches: 1, end: false },
+        ControlFlow::Exec { address: 2, count: 1, fetches: 1, vertex_fetches: 1, synced: false, end: false },
         ControlFlow::AllocateParameters,
         ControlFlow::AllocatePosition,
-        ControlFlow::Exec { address: 3, count: 1, fetches: 0, vertex_fetches: 0, end: true },
+        ControlFlow::Exec { address: 3, count: 1, fetches: 0, vertex_fetches: 0, synced: false, end: true },
     ]);
     let position = VertexFetch {
         destination: 0,
+        source: (0, X),
+        prefetch: 4,
         constant: 0,
         mini: false,
         format: FORMAT_32_32_FLOAT,
@@ -275,9 +289,9 @@ pub fn resolve_vertex_program() -> Vec<u32> {
 pub fn textured_pixel_program(conversion: TexelConversion) -> Vec<u32> {
     let mut program = Vec::new();
     control_flow(&mut program, &[
-        ControlFlow::Exec { address: 2, count: 1, fetches: 1, vertex_fetches: 0, end: false },
+        ControlFlow::Exec { address: 2, count: 1, fetches: 1, vertex_fetches: 0, synced: false, end: false },
         ControlFlow::AllocateParameters,
-        ControlFlow::Exec { address: 3, count: 1 + conversion_instructions(conversion), fetches: 0, vertex_fetches: 0, end: true },
+        ControlFlow::Exec { address: 3, count: 1 + conversion_instructions(conversion), fetches: 0, vertex_fetches: 0, synced: false, end: true },
         ControlFlow::Nop,
     ]);
     program.extend(texture_fetch(0, 0, 0));
@@ -293,9 +307,9 @@ pub fn textured_pixel_program(conversion: TexelConversion) -> Vec<u32> {
 pub fn radial_pixel_program(conversion: TexelConversion) -> Vec<u32> {
     let mut program = Vec::new();
     control_flow(&mut program, &[
-        ControlFlow::Exec { address: 2, count: 5, fetches: 0b1_0000, vertex_fetches: 0, end: false },
+        ControlFlow::Exec { address: 2, count: 5, fetches: 0b1_0000, vertex_fetches: 0, synced: false, end: false },
         ControlFlow::AllocateParameters,
-        ControlFlow::Exec { address: 7, count: 1 + conversion_instructions(conversion), fetches: 0, vertex_fetches: 0, end: true },
+        ControlFlow::Exec { address: 7, count: 1 + conversion_instructions(conversion), fetches: 0, vertex_fetches: 0, synced: false, end: true },
         ControlFlow::Nop,
     ]);
     program.extend(vector(0, MASK_XY, VECTOR_MUL, 0, 0, 0));
@@ -313,7 +327,7 @@ pub fn color_pixel_program() -> Vec<u32> {
     let mut program = Vec::new();
     control_flow(&mut program, &[
         ControlFlow::AllocateParameters,
-        ControlFlow::Exec { address: 1, count: 1, fetches: 0, vertex_fetches: 0, end: true },
+        ControlFlow::Exec { address: 1, count: 1, fetches: 0, vertex_fetches: 0, synced: false, end: true },
     ]);
     program.extend(export(0, MASK_ALL, VECTOR_MAX, 1, 1, 0));
     program
@@ -362,6 +376,12 @@ const MASK_W: u32 = 0x8;
 const VECTOR_ADD: u32 = 0;
 /// `a * b + c`.
 const VECTOR_MULTIPLY_ADD: u32 = 11;
+/// `a >= 0 ? b : c` of each component.
+const VECTOR_SELECT_NOT_NEGATIVE: u32 = 13;
+const VECTOR_DOT4: u32 = 15;
+const VECTOR_DOT3: u32 = 16;
+/// `1 / sqrt(c.w)` of the swizzled operand C.
+const SCALAR_INVERSE_SQRT: u32 = 22;
 /// `register * constant` of one component each (see [`Alu::scalar`]).
 const SCALAR_MULTIPLY_CONSTANT: u32 = 42;
 /// `constant - register` of one component each.
@@ -371,6 +391,9 @@ const SCALAR_RECIPROCAL: u32 = 19;
 /// Dword 1 bits that negate operand A and operand B.
 const NEGATE_A: u32 = 1 << 26;
 const NEGATE_B: u32 = 1 << 25;
+const NEGATE_C: u32 = 1 << 24;
+/// Dword 0 bit that clamps the vector result to 0 through 1.
+const CLAMP_VECTOR: u32 = 1 << 24;
 
 /// An ALU instruction with a vector and a scalar half writing the same
 /// register (or export).
@@ -413,12 +436,179 @@ impl Alu {
 
     fn encode(&self) -> [u32; 3] {
         let export = if self.export { ALU_EXPORT } else { 0 };
+        // The scalar half has a destination of its own.
+        let scalar_destination = if self.scalar_mask != 0 { self.destination << SCALAR_DESTINATION_SHIFT } else { 0 };
         [
-            self.scalar << 26 | self.scalar_mask << 20 | self.vector_mask << 16 | export | self.destination,
+            self.scalar << 26 | self.scalar_mask << 20 | self.vector_mask << 16 | export | scalar_destination | self.destination,
             self.negate | self.a.swizzle() << 16 | self.b.swizzle() << 8 | self.c.swizzle(),
             self.a.is_register() << 31 | self.b.is_register() << 30 | self.c.is_register() << 29 | self.vector << 24 | self.a.index() << 16 | self.b.index() << 8 | self.c.index(),
         ]
     }
+}
+
+/// Vertex fetch constant of the pose the skin program reads.
+pub const POSE_FETCH_CONSTANT: u32 = 94;
+/// Dwords per skin vertex: position (3), normal (3), uv (2), color, joints,
+/// weights.
+pub const SKIN_VERTEX_DWORDS: u32 = 11;
+/// Dwords per entry of a pose. Entry 0 is `(center x, center y, near depth,
+/// rim)`, `(light direction, ambient)`, `(normal scale, diffuse)`; each
+/// entry after it the three rows of a joint.
+pub const POSE_ENTRY_DWORDS: u32 = 12;
+/// General purpose registers the skin program uses.
+pub const SKIN_REGISTERS: u32 = 33;
+
+/// Vertex shader of a skin: blends the rows of up to four joints, fetched
+/// from the pose by the joint numbers of the vertex (from 1), moves and
+/// lights the vertex with them, and exports as [`vertex_program`] does. The
+/// arithmetic is that of `xbox360_draw::skin::Pose`.
+pub fn skin_vertex_program() -> Vec<u32> {
+    use Source::Register;
+
+    const POSITION: u32 = 1;
+    const NORMAL: u32 = 2;
+    const UV: u32 = 3;
+    const COLOR: u32 = 4;
+    const JOINTS: u32 = 5;
+    const WEIGHTS: u32 = 6;
+    /// The first of the three registers of the pose's first entry.
+    const PARAMETERS: u32 = 7;
+    /// The first of the twelve registers of the four joints' rows.
+    const ROWS: u32 = 10;
+    const BLENDED: u32 = 22;
+    const MOVED: u32 = 25;
+    const NEAR: u32 = 26;
+    const SCREEN: u32 = 27;
+    const TURNED: u32 = 28;
+    const LENGTH: u32 = 29;
+    const FACING: u32 = 30;
+    const LIGHT: u32 = 31;
+    const SHADE: u32 = 32;
+
+    let stream = |destination, source, prefetch, mini, format, number_format, select, offset| {
+        VertexFetch { destination, source, prefetch, constant: VERTEX_FETCH_CONSTANT, mini, format, number_format, swizzle: select, stride: SKIN_VERTEX_DWORDS, offset }.encode()
+    };
+    let pose = |destination, source, prefetch, mini, offset| {
+        let select = swizzle(0, 1, 2, 3);
+        VertexFetch { destination, source, prefetch, constant: POSE_FETCH_CONSTANT, mini, format: FORMAT_32_32_32_32_FLOAT, number_format: NUMBER_FLOAT, swizzle: select, stride: POSE_ENTRY_DWORDS, offset }.encode()
+    };
+    let index = (0, X);
+    let vector3 = |w| swizzle(0, 1, 2, w);
+    let all_four = swizzle(0, 1, 2, 3);
+    // A mini fetch stays in the clause of its full fetch.
+    let mut fetches = alloc::vec![
+        alloc::vec![
+            stream(POSITION, index, 7, false, FORMAT_32_32_32_FLOAT, NUMBER_FLOAT, vector3(SELECT_ONE), 0),
+            stream(NORMAL, index, 0, true, FORMAT_32_32_32_FLOAT, NUMBER_FLOAT, vector3(SELECT_ZERO), 3),
+            stream(UV, index, 0, true, FORMAT_32_32_FLOAT, NUMBER_FLOAT, swizzle(0, 1, SELECT_NONE, SELECT_NONE), 6),
+        ],
+        alloc::vec![
+            stream(COLOR, index, 2, false, FORMAT_8_8_8_8, NUMBER_NORMALIZED, all_four, 8),
+            stream(JOINTS, index, 0, true, FORMAT_8_8_8_8, NUMBER_UNSIGNED_INTEGER, all_four, 9),
+            stream(WEIGHTS, index, 0, true, FORMAT_8_8_8_8, NUMBER_NORMALIZED, all_four, 10),
+        ],
+        // The normal's w is 0, the pose's first entry.
+        alloc::vec![
+            pose(PARAMETERS, (NORMAL, W), 7, false, 0),
+            pose(PARAMETERS + 1, index, 0, true, 4),
+            pose(PARAMETERS + 2, (NORMAL, W), 3, false, 8),
+        ],
+    ];
+    for joint in 0..4 {
+        let rows = ROWS + 3 * joint;
+        fetches.push(alloc::vec![
+            pose(rows, (JOINTS, joint), 7, false, 0),
+            pose(rows + 1, index, 0, true, 4),
+            pose(rows + 2, (JOINTS, joint), 3, false, 8),
+        ]);
+    }
+
+    let identity = source_swizzle(X, Y, Z, W);
+    let all = |component| source_swizzle(component, component, component, component);
+    let register = |index| Register(index, identity);
+    let part = |index, component| Register(index, all(component));
+    let unused = register(0);
+    let two = |destination, mask, operation, a, b| Alu::vector(destination, mask, operation, a, b, unused);
+    let (parameters, light, scale) = (PARAMETERS, PARAMETERS + 1, PARAMETERS + 2);
+
+    let mut alu = Vec::new();
+    for row in 0..3 {
+        let (rows, sum) = (ROWS + row, BLENDED + row);
+        alu.push(two(sum, MASK_ALL, VECTOR_MUL, register(rows), part(WEIGHTS, X)));
+        for joint in 1..4 {
+            alu.push(Alu::vector(sum, MASK_ALL, VECTOR_MULTIPLY_ADD, register(rows + 3 * joint), part(WEIGHTS, joint), register(sum)));
+        }
+    }
+    // (x, y, w) and 1 / w.
+    for (row, mask) in [(0, MASK_X), (1, MASK_Y), (2, MASK_W)] {
+        alu.push(two(MOVED, mask, VECTOR_DOT4, register(BLENDED + row), register(POSITION)));
+    }
+    alu.push(Alu::vector(NEAR, 0, VECTOR_MAX, unused, unused, part(MOVED, W)).scalar(SCALAR_RECIPROCAL, MASK_X));
+    // On screen: the center, the depth and a w of 1.
+    alu.push(Alu::vector(SCREEN, MASK_XY, VECTOR_MULTIPLY_ADD, register(MOVED), part(NEAR, X), register(parameters)));
+    alu.push(Alu::vector(SCREEN, MASK_Z, VECTOR_MULTIPLY_ADD, part(NEAR, X), part(parameters, Z), part(POSITION, W)).negate(NEGATE_A));
+    alu.push(two(SCREEN, MASK_W, VECTOR_MAX, part(POSITION, W), part(POSITION, W)));
+    // The normal, 1 long and turned towards the camera.
+    for (row, mask) in [(0, MASK_X), (1, MASK_Y), (2, MASK_Z)] {
+        alu.push(two(TURNED, mask, VECTOR_DOT3, register(BLENDED + row), register(NORMAL)));
+    }
+    alu.push(two(TURNED, MASK_XYZ, VECTOR_MUL, register(TURNED), register(scale)));
+    alu.push(two(LENGTH, MASK_X, VECTOR_DOT3, register(TURNED), register(TURNED)));
+    alu.push(Alu::vector(LENGTH, 0, VECTOR_MAX, unused, unused, part(LENGTH, X)).scalar(SCALAR_INVERSE_SQRT, MASK_Y));
+    alu.push(two(TURNED, MASK_XYZ, VECTOR_MUL, register(TURNED), part(LENGTH, Y)));
+    alu.push(Alu::vector(FACING, MASK_XYZ, VECTOR_SELECT_NOT_NEGATIVE, part(TURNED, Z), register(TURNED), register(TURNED)).negate(NEGATE_C));
+    // LIGHT.x = ambient + diffuse * max(dot(n, lamp), 0).
+    alu.push(two(LIGHT, MASK_X, VECTOR_DOT3, register(FACING), register(light)));
+    alu.push(two(LIGHT, MASK_X, VECTOR_MAX, part(LIGHT, X), part(NORMAL, W)));
+    alu.push(Alu::vector(LIGHT, MASK_X, VECTOR_MULTIPLY_ADD, part(LIGHT, X), part(scale, W), part(light, W)));
+    // LIGHT.y = rim * (1 - n.z)^3 * (1 - alpha).
+    alu.push(two(LIGHT, MASK_Y, VECTOR_ADD, part(POSITION, W), part(FACING, Z)).negate(NEGATE_B));
+    alu.push(two(LIGHT, MASK_Z, VECTOR_MUL, part(LIGHT, Y), part(LIGHT, Y)));
+    alu.push(two(LIGHT, MASK_Y, VECTOR_MUL, part(LIGHT, Z), part(LIGHT, Y)));
+    alu.push(two(LIGHT, MASK_Y, VECTOR_MUL, part(LIGHT, Y), part(parameters, W)));
+    alu.push(two(LIGHT, MASK_Z, VECTOR_ADD, part(POSITION, W), part(COLOR, W)).negate(NEGATE_B));
+    alu.push(two(LIGHT, MASK_Y, VECTOR_MUL, part(LIGHT, Y), part(LIGHT, Z)));
+    alu.push(Alu::vector(SHADE, MASK_XYZ, VECTOR_MULTIPLY_ADD, register(COLOR), part(LIGHT, X), part(LIGHT, Y)));
+    alu.push(two(SHADE, MASK_W, VECTOR_MAX, register(COLOR), register(COLOR)));
+
+    let position = two(EXPORT_POSITION, MASK_ALL, VECTOR_MAX, register(SCREEN), register(SCREEN)).export().encode();
+    let coordinates = two(0, MASK_XY, VECTOR_MAX, register(UV), register(UV)).export().encode();
+    let mut color = two(1, MASK_ALL, VECTOR_MAX, register(SHADE), register(SHADE)).export().encode();
+    color[0] |= CLAMP_VECTOR;
+
+    // Clauses of instructions: the fetches, the arithmetic six at a time,
+    // then each export after its allocation.
+    let clauses: Vec<(bool, Vec<[u32; 3]>)> = fetches
+        .into_iter()
+        .map(|clause| (true, clause))
+        .chain(alu.chunks(6).map(|clause| (false, clause.iter().map(Alu::encode).collect())))
+        .collect();
+    // One control flow instruction per clause, two allocations and two
+    // export clauses, two to an address.
+    let control = (clauses.len() + 4).div_ceil(2) as u32;
+    let mut address = control;
+    let mut flow = Vec::new();
+    let mut body = Vec::new();
+    let mut clause = |flow: &mut Vec<ControlFlow>, is_fetch: bool, instructions: &[[u32; 3]], end: bool| {
+        let count = instructions.len() as u32;
+        let mask = if is_fetch { (1 << count) - 1 } else { 0 };
+        let synced = address != control;
+        flow.push(ControlFlow::Exec { address, count, fetches: mask, vertex_fetches: mask, synced, end });
+        body.extend(instructions.iter().flatten().copied());
+        address += count;
+    };
+    for (is_fetch, instructions) in &clauses {
+        clause(&mut flow, *is_fetch, instructions, false);
+    }
+    flow.push(ControlFlow::AllocatePosition);
+    clause(&mut flow, false, &[position], false);
+    flow.push(ControlFlow::AllocateParameters);
+    clause(&mut flow, false, &[coordinates, color], true);
+
+    let mut program = Vec::new();
+    control_flow(&mut program, &flow);
+    program.extend(body);
+    program
 }
 
 /// Pixel constants the text shadow program reads.
@@ -548,17 +738,17 @@ pub fn shadow_pixel_program(output: ShadowOutput) -> Vec<u32> {
     let mut program = Vec::new();
     if body <= 6 {
         control_flow(&mut program, &[
-            ControlFlow::Exec { address: 2, count: 3, fetches: 0b110, vertex_fetches: 0, end: false },
+            ControlFlow::Exec { address: 2, count: 3, fetches: 0b110, vertex_fetches: 0, synced: false, end: false },
             ControlFlow::AllocateParameters,
-            ControlFlow::Exec { address: body_address, count: body, fetches: 0, vertex_fetches: 0, end: false },
-            ControlFlow::Exec { address: body_address + body, count: 1, fetches: 0, vertex_fetches: 0, end: true },
+            ControlFlow::Exec { address: body_address, count: body, fetches: 0, vertex_fetches: 0, synced: false, end: false },
+            ControlFlow::Exec { address: body_address + body, count: 1, fetches: 0, vertex_fetches: 0, synced: false, end: true },
         ]);
     } else {
         control_flow(&mut program, &[
-            ControlFlow::Exec { address: 2, count: 3, fetches: 0b110, vertex_fetches: 0, end: false },
+            ControlFlow::Exec { address: 2, count: 3, fetches: 0b110, vertex_fetches: 0, synced: false, end: false },
             ControlFlow::AllocateParameters,
-            ControlFlow::Exec { address: body_address, count: 6, fetches: 0, vertex_fetches: 0, end: false },
-            ControlFlow::Exec { address: body_address + 6, count: body - 5, fetches: 0, vertex_fetches: 0, end: true },
+            ControlFlow::Exec { address: body_address, count: 6, fetches: 0, vertex_fetches: 0, synced: false, end: false },
+            ControlFlow::Exec { address: body_address + 6, count: body - 5, fetches: 0, vertex_fetches: 0, synced: false, end: true },
         ]);
     }
     // r2.xy = r0.xy - offset
@@ -597,6 +787,41 @@ mod tests {
     }
 
     #[test]
+    fn the_skin_program_runs_every_instruction_once_and_in_order() {
+        let program = skin_vertex_program();
+        let control = (program[0] & 0xfff) as usize;
+        let mut next = control;
+        let mut fetches = 0;
+        for triple in program[..control * 3].chunks_exact(3) {
+            let low = u64::from(triple[0]) | (u64::from(triple[1] & LOW_HALF) << 32);
+            let high = u64::from(triple[1] >> 16) | (u64::from(triple[2]) << 16);
+            for instruction in [low, high] {
+                if !matches!(instruction >> 44, 1 | 2) {
+                    continue;
+                }
+                let (address, count) = ((instruction & 0xfff) as usize, (instruction >> 12 & 7) as usize);
+                assert_eq!(address, next);
+                assert!((1..=6).contains(&count));
+                let marked = (instruction >> 28 & 0xf).count_ones() as usize;
+                assert!(marked == 0 || (marked == count && count <= 4));
+                fetches += marked;
+                next += count;
+            }
+        }
+        assert_eq!(next * 3, program.len());
+        // Six of the vertex, three of the pose's first entry, three a joint.
+        assert_eq!(fetches, 21);
+    }
+
+    #[test]
+    fn a_scalar_result_goes_to_the_instruction_s_register() {
+        let value = Source::Register(3, 0);
+        let word = Alu::vector(26, 0, VECTOR_MAX, value, value, value).scalar(SCALAR_RECIPROCAL, MASK_X).encode()[0];
+        assert_eq!(word >> SCALAR_DESTINATION_SHIFT & 0x3f, 26);
+        assert_eq!(word & 0x3f, 26);
+    }
+
+    #[test]
     fn premultiply_adds_one_instruction_to_the_final_exec() {
         let programs: [(fn(TexelConversion) -> Vec<u32>, usize, usize); 2] = [(textured_pixel_program, 6, 2), (radial_pixel_program, 6, 6)];
         for (program, control, instructions) in programs {
@@ -622,7 +847,7 @@ mod tests {
     #[test]
     fn control_flow_pairs_split_instruction_b_across_dwords() {
         let mut program = Vec::new();
-        control_flow(&mut program, &[ControlFlow::Nop, ControlFlow::Exec { address: 7, count: 1, fetches: 0, vertex_fetches: 0, end: true }]);
+        control_flow(&mut program, &[ControlFlow::Nop, ControlFlow::Exec { address: 7, count: 1, fetches: 0, vertex_fetches: 0, synced: false, end: true }]);
         assert_eq!(program, [0, 0x1007 << 16, 0x2200_0000]);
     }
 
