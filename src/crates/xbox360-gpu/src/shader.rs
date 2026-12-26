@@ -242,6 +242,34 @@ pub fn vertex_program() -> Vec<u32> {
     program
 }
 
+/// Vertex shader of a resolve's rect list: the position (pixels) in vertex
+/// fetch constant 0 to the position export, and nothing else. Parameter
+/// space is allocated all the same, as xsdk's resolve program does.
+pub fn resolve_vertex_program() -> Vec<u32> {
+    let mut program = Vec::new();
+    control_flow(&mut program, &[
+        ControlFlow::Exec { address: 2, count: 1, fetches: 1, vertex_fetches: 1, end: false },
+        ControlFlow::AllocateParameters,
+        ControlFlow::AllocatePosition,
+        ControlFlow::Exec { address: 3, count: 1, fetches: 0, vertex_fetches: 0, end: true },
+    ]);
+    let position = VertexFetch {
+        destination: 0,
+        constant: 0,
+        mini: false,
+        format: FORMAT_32_32_FLOAT,
+        number_format: NUMBER_FLOAT,
+        swizzle: swizzle(0, 1, SELECT_ONE, SELECT_ONE),
+        stride: 2,
+        offset: 0,
+    };
+    program.extend(position.encode());
+    program.extend(export(EXPORT_POSITION, MASK_ALL, VECTOR_MAX, 0, 0, 0));
+    // As long as libxenon's and Direct3D's, which end in an empty slot.
+    program.extend([0; 3]);
+    program
+}
+
 /// Pixel shader: texture 0 at interpolator 0, converted, times
 /// interpolator 1.
 pub fn textured_pixel_program(conversion: TexelConversion) -> Vec<u32> {

@@ -720,14 +720,6 @@ mod console {
             }
         }
 
-        /// Make the other front buffer the back buffer, so that drawing
-        /// leaves the finished frame alone. Call again to turn back before
-        /// presenting.
-        pub fn turn_buffers(&mut self) {
-            self.wait_for_flip();
-            self.back ^= 1;
-        }
-
         /// How many of the pixels sampled from the system's picture are
         /// black, and how many were sampled.
         pub fn black_in_system_picture(&mut self) -> (u32, u32) {
