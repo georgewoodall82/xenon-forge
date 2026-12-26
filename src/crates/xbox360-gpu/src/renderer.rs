@@ -33,6 +33,8 @@ use xbox360_video::ring::Ring;
 use xbox360_video::ring::type0;
 use xbox360_video::ring::type3;
 
+use crate::edram;
+use crate::edram::Samples;
 use crate::shader;
 use crate::shader::ShadowOutput;
 use crate::shader::TexelConversion;
@@ -75,9 +77,9 @@ mod register {
     pub const CONSTANTS_5000: u16 = 0x5000;
     /// Added to every vertex index of a draw.
     pub const INDEX_OFFSET: u16 = 0x2102;
-    pub const COPY_2301: u16 = 0x2301;
+    pub const AA_CONFIG: u16 = 0x2301;
     pub const COPY_2007: u16 = 0x2007;
-    pub const MASK_2312: u16 = 0x2312;
+    pub const AA_MASK: u16 = 0x2312;
     pub const MISC_05C8: u16 = 0x05c8;
     pub const MISC_0F01: u16 = 0x0f01;
     pub const FLUSH_0E00: u16 = 0x0e00;
@@ -164,18 +166,18 @@ fn blend(mode: BlendMode, destination: Destination) -> u32 {
 }
 
 /// Surface register (0x2000) of a 32 bpp surface `width` pixels wide, as
-/// D3D's surface setup (0x921237E0) computes it without multisampling:
-/// the width rounded up to 32 in bits 18-31 and the EDRAM pitch, the width
+/// D3D's surface setup (0x921237E0) computes it: the width rounded up to 32
+/// in bits 18-31, the samples in bits 16-17 and the EDRAM pitch, the width
 /// rounded up to 80, in bits 0-13.
-const fn surface_info(width: u32) -> u32 {
-    width.next_multiple_of(32) << 18 | width.next_multiple_of(EDRAM_TILE_WIDTH)
+const fn surface_info(width: u32, samples: Samples) -> u32 {
+    width.next_multiple_of(32) << 18 | samples.surface_field() | width.next_multiple_of(edram::TILE_WIDTH)
 }
 
-/// Pixels per EDRAM tile row and rows per tile at 32 bpp, and the EDRAM
-/// size in tiles (D3D's limit in 0x92123C48).
-const EDRAM_TILE_WIDTH: u32 = 80;
-const EDRAM_TILE_HEIGHT: u32 = 16;
-const EDRAM_TILES: u32 = 0x800;
+/// The rasterizer's setup register, with multisampling on where the surface
+/// has it (bit 15).
+const fn setup_control(samples: Samples) -> u32 {
+    value::SETUP_CONTROL | (samples.multisampled() as u32) << 15
+}
 
 /// Values of registers and packets as D3D writes them for 2D drawing, from
 /// captured command streams (xenos-gpu.md). Where a field's meaning is
@@ -209,19 +211,24 @@ mod value {
     pub const SETUP_CONTROL: u32 = 0x0001_0000;
     /// Vertex positions are in pixels: no viewport transform.
     pub const VIEWPORT_TRANSFORM_PIXELS: u32 = 0x300;
+    /// SQ_CONTEXT_MISC while drawing: every value the pixel program reads is
+    /// taken at the middle of the samples covered. At the pixel's centre,
+    /// which with several samples may lie outside the triangle, it would be
+    /// carried past the triangle's edge.
+    const CONTEXT_CENTROIDS_ONLY: u32 = 0;
     /// Program control for the vertex and pixel programs of `shader`: vertex
     /// registers r0-r2, pixel registers r0-r3, two vertex exports.
-    pub const PROGRAM_CONTROL_DRAW: [u32; 3] = [0x1011_0302, 8, 0x0001_0003];
+    pub const PROGRAM_CONTROL_DRAW: [u32; 3] = [0x1011_0302, CONTEXT_CENTROIDS_ONLY, 0x0001_0003];
     /// As for drawing, with the vertex program's highest register in the low
     /// bits raised to the skin program's.
-    pub const PROGRAM_CONTROL_SKIN: [u32; 3] = [0x1011_0300 | (crate::shader::SKIN_REGISTERS - 1), 8, 0x0001_0003];
+    pub const PROGRAM_CONTROL_SKIN: [u32; 3] = [0x1011_0300 | (crate::shader::SKIN_REGISTERS - 1), CONTEXT_CENTROIDS_ONLY, 0x0001_0003];
     /// Program control for the resolve's vertex program: registers r0-r2,
     /// no exports, no pixel program; and no context settings.
     pub const PROGRAM_CONTROL_RESOLVE: [u32; 2] = [0x0001_0002, 0];
     /// Coherency actions over the memory a resolve wrote, as xsdk asks.
     pub const COHERENCY_RESOLVE: u32 = 0x0300_0100;
     pub const CONSTANTS_5000_DRAW: [u32; 3] = [0, 0x0002_5000, 0];
-    pub const MASK_2312: u32 = 0xffff;
+    pub const AA_MASK: u32 = 0xffff;
     /// Payloads of packet 0x3B at frame start, before the resolve and at
     /// the end of a frame.
     pub const STATE_3B_FRAME: u32 = 0x300;
@@ -436,8 +443,8 @@ impl Texture {
 
         let pitch_tiles = width.div_ceil(TILE_EDGE);
         // A scene is drawn in one piece, with its depth after its color.
-        let whole = Surface { width: pitch_tiles * TILE_EDGE, height: height.next_multiple_of(TILE_EDGE), depth: scene };
-        if scene && whole.edram_tiles() > EDRAM_TILES {
+        let whole = Surface { width: pitch_tiles * TILE_EDGE, height: height.next_multiple_of(TILE_EDGE), depth: scene, samples: Samples::One };
+        if scene && whole.edram_tiles() > edram::TILES {
             return Err(too_large);
         }
         let bytes = pitch_tiles * height.div_ceil(TILE_EDGE) * TILE_BYTES;
@@ -783,6 +790,8 @@ pub struct Gpu {
     radial_programs: ConversionPrograms,
     shadow_programs: ShadowPrograms,
     color_program: Vec<u32>,
+    /// Samples of each pixel of the frame. Render targets have one.
+    samples: Samples,
 }
 
 #[derive(Clone, Copy)]
@@ -814,7 +823,14 @@ impl Gpu {
                 straight: shader::shadow_pixel_program(ShadowOutput::Straight),
             },
             color_program: shader::color_pixel_program(),
+            samples: Samples::One,
         })
+    }
+
+    /// Draws the frames that follow with `samples` of each pixel, which
+    /// smooths the edges of triangles. Render targets keep one.
+    pub fn set_samples(&mut self, samples: Samples) {
+        self.samples = samples;
     }
 
     /// Render `list` and flip `display` to it at the next vertical blank.
@@ -839,7 +855,16 @@ impl Gpu {
         let vertices_of = |commands: &[DrawCommand]| -> usize { commands.iter().map(|command| list.command_triangles(command).len() * 3).sum() };
         // Each surface takes a clear rect and resolve corners from the arena.
         let surface_vertices = CLEAR_VERTICES + RESOLVE_ARENA_VERTICES;
-        let mut needed = vertices_of(list.commands()) + surface_vertices;
+        // The frame is drawn in as many bands as it takes, its vertices
+        // stored once between them.
+        let (width, height) = {
+            let size = display.size();
+            (size.width, size.height)
+        };
+        let samples = self.samples;
+        let band_height = samples.band_height(width, TILE_EDGE);
+        let bands = height.div_ceil(band_height) as usize;
+        let mut needed = vertices_of(list.commands()) + bands * surface_vertices;
         for pass in list.target_passes() {
             if let Some(target) = self.textures.get(pass.target()).and_then(Texture::target_layout) {
                 needed += target.bands() as usize * (vertices_of(list.pass_commands(pass)) + surface_vertices);
@@ -877,7 +902,7 @@ impl Gpu {
         let mut vertices = Arena { words, written: 0 };
 
         let commands = &mut Commands { ring };
-        let frame = Surface { width: back.size.width, height: back.size.height, depth: false };
+        let frame = Surface { width: back.size.width, height: back.size.height, depth: false, samples: Samples::One };
         surface_state(commands, frame);
         // This arena held the frame before last, which the vertex cache may
         // still hold some of.
@@ -925,12 +950,12 @@ impl Gpu {
             let band_height = target.band_height();
             let mut top = 0;
             while top < target.height {
-                let surface = Surface { width: target.width, height: band_height.min(target.height - top), depth: target.scene };
+                let surface = Surface { width: target.width, height: band_height.min(target.height - top), depth: target.scene, samples: Samples::One };
                 pass.begin_surface(surface);
-                pass.clear(surface, Rgba8::TRANSPARENT);
+                pass.clear(surface, Rgba8::TRANSPARENT, 0);
                 // A scene holds premultiplied color, as the frame does.
                 let destination = if target.scene { Destination::Frame } else { Destination::Target };
-                pass.draw_commands(list.pass_commands(target_pass), Some(id), destination, top, surface);
+                pass.draw_commands(list.pass_commands(target_pass), Some(id), destination, top, surface, Window::of(surface, 0), &mut []);
                 let destination = ResolveDestination {
                     address: target.address + top / TILE_EDGE * target.pitch_tiles * TILE_BYTES,
                     pitch: target.pitch_tiles * TILE_EDGE,
@@ -946,13 +971,35 @@ impl Gpu {
             drew_target = true;
         }
 
-        // A resolve leaves copy state behind.
-        if drew_target {
-            pass.begin_surface(frame);
+        let color = list.clear_color().unwrap_or(Rgba8::TRANSPARENT);
+        // Where each command's vertices are, once the first band has put them
+        // there.
+        let mut placed = alloc::vec![None; list.commands().len()];
+        let mut top = 0;
+        while top < frame.height {
+            let surface = Surface { height: band_height.min(frame.height - top), samples, ..frame };
+            // A resolve leaves copy state behind.
+            if drew_target || top > 0 || samples.multisampled() {
+                pass.begin_surface(surface);
+            }
+            // Draws are placed as on the whole frame and moved up into the
+            // band.
+            pass.commands.registers(register::WINDOW_OFFSET, &[window_offset(top)]);
+            pass.clear(surface, color, top);
+            pass.draw_commands(list.commands(), None, Destination::Frame, 0, surface, Window::of(surface, top), &mut placed);
+            let destination = ResolveDestination { address: back.address.0 + top * back.pitch * TEXEL_BYTES, pitch: back.pitch, height: surface.height };
+            pass.resolve(surface, destination);
+            top += surface.height;
+            // The next band is drawn over this one in EDRAM.
+            if top < frame.height {
+                pass.commands.ring.wait_for_pipeline();
+            }
         }
-        pass.clear(frame, list.clear_color().unwrap_or(Rgba8::TRANSPARENT));
-        pass.draw_commands(list.commands(), None, Destination::Frame, 0, frame);
-        pass.resolve(frame, ResolveDestination { address: back.address.0, pitch: back.pitch, height: frame.height });
+        // What draws after the frame, the system's own screens among it, is
+        // not expecting more than one sample.
+        if samples.multisampled() {
+            single_sample(pass.commands, frame.width);
+        }
 
         self.loaded = Some(LoadedPrograms { epoch, pixel: programs.loaded });
         Ok(())
@@ -966,12 +1013,45 @@ struct Surface {
     height: u32,
     /// Has a depth buffer behind its color.
     depth: bool,
+    samples: Samples,
+}
+
+/// The rows of the picture a surface holds, from `top` to `bottom`, in which
+/// draws and their scissors are placed.
+#[derive(Clone, Copy)]
+struct Window {
+    top: u32,
+    bottom: u32,
+    width: u32,
+}
+
+impl Window {
+    fn of(surface: Surface, top: u32) -> Self {
+        Self { top, bottom: top + surface.height, width: surface.width }
+    }
+
+    /// The window scissor's corners for a draw clipped to `clip`, or `None`
+    /// where none of it falls in these rows.
+    fn scissor(self, clip: Option<ClipRect>) -> Option<(u32, u32)> {
+        let clamp = |value: i32| value.clamp(0, SCISSOR_MAX) as u32;
+        let (left, top, right, bottom) = match clip {
+            Some(clip) => (clamp(clip.left), clamp(clip.top).max(self.top), clamp(clip.right), clamp(clip.bottom).min(self.bottom)),
+            None => (0, self.top, self.width, self.bottom),
+        };
+        (top < bottom).then_some((top << 16 | left, bottom << 16 | right))
+    }
+}
+
+/// The window offset register for a surface holding the rows from `top`: a
+/// signed 15 bit offset down in bits 16-30.
+const fn window_offset(top: u32) -> u32 {
+    ((top as i32).wrapping_neg() as u32 & 0x7fff) << 16
 }
 
 impl Surface {
     /// EDRAM tiles of the color buffer, which the depth buffer follows.
     fn color_tiles(self) -> u32 {
-        self.width.div_ceil(EDRAM_TILE_WIDTH) * self.height.div_ceil(EDRAM_TILE_HEIGHT)
+        self.samples.tiles(self.width, self.height)
     }
 
     fn edram_tiles(self) -> u32 {
@@ -1019,9 +1099,7 @@ impl TargetLayout {
         if self.scene {
             return self.height;
         }
-        let tiles_per_row_group = self.width.div_ceil(EDRAM_TILE_WIDTH);
-        let rows = EDRAM_TILES / tiles_per_row_group * EDRAM_TILE_HEIGHT;
-        (rows / TILE_EDGE * TILE_EDGE).max(TILE_EDGE)
+        Samples::One.band_height(self.width, TILE_EDGE)
     }
 
     fn bands(self) -> u32 {
@@ -1049,28 +1127,42 @@ impl PassContext<'_, '_, '_> {
         self.commands.registers(register::PROGRAM_CONTROL, &value::PROGRAM_CONTROL_DRAW);
     }
 
-    /// Fills `surface` with `color`, ignoring blending and the mask.
-    fn clear(&mut self, surface: Surface, color: Rgba8) {
-        let (width, height) = (surface.width as f32, surface.height as f32);
+    /// Fills `surface`, which holds the rows from `top`, with `color`,
+    /// ignoring blending and the mask.
+    fn clear(&mut self, surface: Surface, color: Rgba8, top: u32) {
+        let window = Window::of(surface, top);
+        let (width, top, bottom) = (surface.width as f32, window.top as f32, window.bottom as f32);
         let first = self.vertices.vertex_count();
         let corner = |x: f32, y: f32| Vertex { position: [x, y], uv: [0.0, 0.0], color };
-        for vertex in [corner(0.0, 0.0), corner(width, 0.0), corner(width, height), corner(0.0, 0.0), corner(width, height), corner(0.0, height)] {
+        for vertex in [corner(0.0, top), corner(width, top), corner(width, bottom), corner(0.0, top), corner(width, bottom), corner(0.0, bottom)] {
             // As far away as depth goes.
             self.vertices.push(&vertex, 1.0);
         }
         let depth = if surface.depth { value::DEPTH_CONTROL_CLEAR } else { value::DEPTH_CONTROL_2D };
         let vertices = VertexSource::Arena { address: self.arena, first };
-        draw(self.commands, self.programs, PixelProgram::Color, vertices, CLEAR_VERTICES, BLEND_REPLACE, ColorWriteMask::ALL, depth, None, surface.corner());
+        draw(self.commands, self.programs, PixelProgram::Color, vertices, CLEAR_VERTICES, BLEND_REPLACE, ColorWriteMask::ALL, depth, None, window);
     }
 
-    /// Draws `draw_commands` moved up by `top` rows. A command sampling
-    /// `skip`, the pass's own target, draws nothing.
-    fn draw_commands(&mut self, draw_commands: &[DrawCommand], skip: Option<TextureId>, destination: Destination, top: u32, surface: Surface) {
+    /// Draws `draw_commands` moved up by `top` rows, clipped to `window`. A
+    /// command sampling `skip`, the pass's own target, draws nothing.
+    /// `placed` keeps where each command's vertices went, for drawing the
+    /// same list again; it may be empty.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_commands(
+        &mut self,
+        draw_commands: &[DrawCommand],
+        skip: Option<TextureId>,
+        destination: Destination,
+        top: u32,
+        surface: Surface,
+        window: Window,
+        placed: &mut [Option<(usize, usize)>],
+    ) {
         let source = self.list.vertices();
         let shift = top as f32;
         // Whether the skin program is in place of the vertex program.
         let mut skinning = false;
-        for command in draw_commands {
+        for (ordinal, command) in draw_commands.iter().enumerate() {
             let depth = match command.depth() {
                 None => value::DEPTH_CONTROL_2D,
                 // Meshes are drawn into scene targets only.
@@ -1164,23 +1256,30 @@ impl PassContext<'_, '_, '_> {
                         self.end_skinning();
                         skinning = false;
                     }
-                    let first = self.vertices.vertex_count();
-                    for triangle in self.list.command_triangles(command) {
-                        for &index in triangle {
-                            let vertex = source[index as usize];
-                            let moved = Vertex {
-                                position: [vertex.position[0], vertex.position[1] - shift],
-                                uv: [vertex.uv[0] - center[0], vertex.uv[1] - center[1]],
-                                ..vertex
-                            };
-                            self.vertices.push(&moved, self.list.depths()[index as usize]);
+                    let (first, count) = placed.get(ordinal).copied().flatten().unwrap_or_else(|| {
+                        let first = self.vertices.vertex_count();
+                        for triangle in self.list.command_triangles(command) {
+                            for &index in triangle {
+                                let vertex = source[index as usize];
+                                let moved = Vertex {
+                                    position: [vertex.position[0], vertex.position[1] - shift],
+                                    uv: [vertex.uv[0] - center[0], vertex.uv[1] - center[1]],
+                                    ..vertex
+                                };
+                                self.vertices.push(&moved, self.list.depths()[index as usize]);
+                            }
                         }
-                    }
-                    (VertexSource::Arena { address: self.arena, first }, self.vertices.vertex_count() - first)
+                        let count = self.vertices.vertex_count() - first;
+                        if let Some(slot) = placed.get_mut(ordinal) {
+                            *slot = Some((first, count));
+                        }
+                        (first, count)
+                    });
+                    (VertexSource::Arena { address: self.arena, first }, count)
                 }
             };
             let clip = command.clip().map(|clip| ClipRect { top: clip.top - top as i32, bottom: clip.bottom - top as i32, ..clip });
-            draw(self.commands, self.programs, pixel, vertices, count, blend(mode, destination), command.color_write(), depth, clip, surface.corner());
+            draw(self.commands, self.programs, pixel, vertices, count, blend(mode, destination), command.color_write(), depth, clip, window);
         }
         if skinning {
             self.end_skinning();
@@ -1208,7 +1307,10 @@ fn surface_state(commands: &mut Commands, surface: Surface) {
     commands.registers(register::WINDOW_OFFSET, &[0, 0, surface.corner()]);
     commands.registers(register::MISC_05C8, &[value::MISC_05C8]);
     commands.registers(register::MISC_0F01, &[value::MISC_0F01]);
-    commands.registers(register::SURFACE, &[surface_info(surface.width), 0, surface.depth_info()]);
+    commands.registers(register::SURFACE, &[surface_info(surface.width, surface.samples), 0, surface.depth_info()]);
+    commands.registers(register::AA_CONFIG, &[surface.samples.aa_config()]);
+    // Every sample is drawn to, whatever was left there.
+    commands.registers(register::AA_MASK, &[value::AA_MASK]);
     commands.registers(register::MISC_2100, &[value::MISC_2100_DRAW, 0, 0]);
     commands.registers(register::COLOR_MASK, &[u32::from(ColorWriteMask::ALL.bits())]);
     commands.registers(register::STENCIL_210D, &[value::STENCIL_210D, value::ALPHA_REFERENCE]);
@@ -1221,12 +1323,19 @@ fn surface_state(commands: &mut Commands, surface: Surface) {
         value::COLOR_CONTROL,
         0,
         value::CLIP_CONTROL,
-        value::SETUP_CONTROL,
+        setup_control(surface.samples),
         value::VIEWPORT_TRANSFORM_PIXELS,
     ]);
     commands.registers(register::MODE_CONTROL, &[Mode::Draw as u32]);
     commands.registers(register::BLEND_CONTROL_1, &[normal, normal, normal]);
     commands.packet(opcode::STATE_3B, &[value::STATE_3B_FRAME]);
+}
+
+/// Turns multisampling off, leaving the surface's size as it is.
+fn single_sample(commands: &mut Commands, width: u32) {
+    commands.registers(register::SURFACE, &[surface_info(width, Samples::One), 0]);
+    commands.registers(register::AA_CONFIG, &[Samples::One.aa_config()]);
+    commands.registers(register::CLIP_CONTROL, &[value::CLIP_CONTROL, value::SETUP_CONTROL, value::VIEWPORT_TRANSFORM_PIXELS]);
 }
 
 /// Make the next fetches from `size` bytes at `address` read memory.
@@ -1313,25 +1422,19 @@ fn draw(
     color_write: ColorWriteMask,
     depth_control: u32,
     clip: Option<ClipRect>,
-    full: u32,
+    window: Window,
 ) {
-    if count == 0 {
+    let Some((top_left, bottom_right)) = window.scissor(clip).filter(|_| count > 0) else {
         return;
-    }
+    };
     programs.select(commands, pixel);
     commands.registers(register::DEPTH_CONTROL, &[depth_control]);
     commands.registers(register::BLEND_CONTROL, &[blend_value]);
     // D3D's COLORWRITEENABLE setter (0x92125008) stores the state's bits
     // unchanged as bits 0-3 of this register.
     commands.registers(register::COLOR_MASK, &[u32::from(color_write.bits())]);
-    // Window scissor: top left and bottom right (exclusive), y << 16 | x.
-    let (top_left, bottom_right) = match clip {
-        Some(clip) => {
-            let clamp = |value: i32| value.clamp(0, SCISSOR_MAX) as u32;
-            (clamp(clip.top) << 16 | clamp(clip.left), clamp(clip.bottom) << 16 | clamp(clip.right))
-        }
-        None => (0, full),
-    };
+    // Window scissor: top left and bottom right (exclusive), y << 16 | x,
+    // moved with the window offset as the vertices are.
     commands.registers(register::WINDOW_SCISSOR, &[top_left, bottom_right]);
     vertex_source(commands, vertices, count);
     commands.packet(opcode::DRAW, &[0, draw_control(count as u32, Primitive::TriangleList)]);
@@ -1344,12 +1447,13 @@ fn draw(
 /// program left in place, a retail console skipped two resolves in three.
 /// The drawing program is loaded again afterwards.
 fn resolve(commands: &mut Commands, surface: Surface, destination: ResolveDestination, packed: u32, programs: &Programs) {
-    commands.registers(register::WINDOW_SCISSOR, &[0, surface.corner()]);
+    // The copy is of the surface itself, wherever its rows are on the frame.
+    commands.registers(register::WINDOW_OFFSET, &[0, 0, surface.corner()]);
     fetch_cache_flush(commands, packed & !(PAGE_BYTES - 1), 2 * PAGE_BYTES);
-    commands.registers(register::SURFACE, &[surface_info(surface.width), 0]);
-    commands.registers(register::COPY_2301, &[0]);
+    commands.registers(register::SURFACE, &[surface_info(surface.width, surface.samples), 0]);
+    commands.registers(register::AA_CONFIG, &[surface.samples.aa_config()]);
     commands.registers(register::COLOR_MASK, &[u32::from(ColorWriteMask::ALL.bits())]);
-    commands.registers(register::RESOLVE, &[value::RESOLVE_CONTROL, destination.address, destination.height << 16 | destination.pitch, value::RESOLVE_DESTINATION_FORMAT]);
+    commands.registers(register::RESOLVE, &[value::RESOLVE_CONTROL | surface.samples.resolve_select(), destination.address, destination.height << 16 | destination.pitch, value::RESOLVE_DESTINATION_FORMAT]);
     // Written twice, as xsdk does.
     commands.registers(register::MODE_CONTROL, &[Mode::Copy as u32]);
     commands.registers(register::MODE_CONTROL, &[Mode::Copy as u32]);
@@ -1360,9 +1464,9 @@ fn resolve(commands: &mut Commands, surface: Surface, destination: ResolveDestin
     commands.registers(register::PROGRAM_CONTROL, &value::PROGRAM_CONTROL_RESOLVE);
     commands.registers(register::DEPTH_2203, &[0]);
     commands.registers(register::MISC_2100, &[value::MISC_2100_RESOLVE, 0, 0]);
-    commands.registers(register::CLIP_CONTROL, &[value::CLIP_CONTROL, value::SETUP_CONTROL, value::VIEWPORT_TRANSFORM_PIXELS]);
+    commands.registers(register::CLIP_CONTROL, &[value::CLIP_CONTROL, setup_control(surface.samples), value::VIEWPORT_TRANSFORM_PIXELS]);
     commands.registers(register::COPY_2007, &[0]);
-    commands.registers(register::MASK_2312, &[value::MASK_2312]);
+    commands.registers(register::AA_MASK, &[value::AA_MASK]);
     let [unused0, unused1] = value::UNUSED_VERTEX_FETCH;
     let corners = [packed | fetch::TYPE_VERTEX, vertex_fetch_size(RESOLVE_CORNERS * PACKED_CORNER_DWORDS)];
     commands.registers(register::FETCH_CONSTANTS, &[corners[0], corners[1], unused0, unused1, unused0, unused1]);

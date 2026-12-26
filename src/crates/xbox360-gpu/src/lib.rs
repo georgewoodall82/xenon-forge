@@ -13,7 +13,10 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod edram;
 pub mod shader;
+
+pub use self::edram::Samples;
 
 #[cfg(target_os = "xbox360")]
 mod renderer;
