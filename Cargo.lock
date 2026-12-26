@@ -1447,6 +1447,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "xbox360-audio"
+version = "0.2.0"
+dependencies = [
+ "xbox360-sys",
+ "xbox360-system",
+ "xbox360-time",
+]
+
+[[package]]
 name = "xbox360-bindgen"
 version = "0.1.0"
 dependencies = [

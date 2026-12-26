@@ -1,0 +1,26 @@
+rust_library(
+    name = "xbox360-audio",
+    srcs = glob(["src/**/*.rs"]),
+    crate = "xbox360_audio",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["PUBLIC"],
+    # The render driver exists only on the console.
+    deps = select({
+        "//platforms:target[xbox]": [
+            "//src/crates/xbox360-sys:xbox360-sys",
+            "//src/crates/xbox360-system:xbox360-system",
+            "//src/crates/xbox360-time:xbox360-time",
+        ],
+        "DEFAULT": [],
+    }),
+)
+
+# Host tests of the mixer.
+rust_test(
+    name = "xbox360-audio-test",
+    srcs = glob(["src/**/*.rs"]),
+    crate = "xbox360_audio",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+)
