@@ -11,6 +11,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod draw;
+pub mod dxt;
 pub mod error;
 pub mod image;
 pub mod skin;

@@ -3,6 +3,7 @@ use core::num::NonZeroU32;
 
 use crate::draw::Rgba8;
 use crate::draw::TextureId;
+use crate::dxt::Dxt1;
 use crate::error::ImageLayoutError;
 use crate::error::TextureError;
 use crate::image::AlphaMode;
@@ -66,6 +67,12 @@ pub trait TextureStore {
     /// ([`crate::image::AlphaMode::Straight`]) are sampled as render
     /// targets are, see [`Self::create_target`].
     fn create_texture(&mut self, image: Image) -> Result<TextureId, TextureError>;
+
+    /// Creates an opaque texture of DXT1 blocks. A backend that does not
+    /// sample them takes their pixels.
+    fn create_dxt1_texture(&mut self, picture: Dxt1) -> Result<TextureId, TextureError> {
+        self.create_texture(picture.decode())
+    }
 
     /// Replaces the contents of `id`. The size may change. Fails for a
     /// render target.

@@ -3,6 +3,7 @@ use core::fmt;
 use core::num::NonZeroU32;
 
 use xbox360_draw::draw::AddressMode;
+use xbox360_draw::dxt::{Dxt1, BLOCK, BLOCK_WORDS};
 use xbox360_draw::draw::BlendMode;
 use xbox360_draw::draw::ClipRect;
 use xbox360_draw::draw::ColorWriteMask;
@@ -46,6 +47,9 @@ const ARENA_BYTES: u32 = 0x0010_0000 * 4;
 /// Texture rows are padded to the fetch constant's pitch unit.
 const PITCH_TEXELS: u32 = 32;
 const TEXEL_BYTES: u32 = 4;
+/// Rows of DXT1 blocks are padded to the 256 bytes a linear texture's pitch
+/// takes: 32 blocks, 128 texels.
+const BLOCK_PITCH_TEXELS: u32 = 128;
 /// Allocation granule of physical memory.
 const PAGE_BYTES: u32 = 0x1000;
 /// Pixels per edge of a tile of the layout that resolves write (as in the
@@ -256,6 +260,14 @@ mod fetch {
     pub const TYPE_VERTEX: u32 = 3;
     /// Type field of a texture fetch constant.
     pub const TYPE_TEXTURE: u32 = 2;
+    /// Endian field: swap the bytes of each 16-bit word.
+    pub const ENDIAN_8_IN_16: u32 = 1;
+    /// Texture dword 1: format DXT1.
+    pub const FORMAT_DXT1: u32 = 18;
+    /// The four swizzle fields of texture dword 3, and their value that
+    /// passes each channel through in place.
+    pub const SWIZZLE_MASK: u32 = 0xfff << 1;
+    pub const SWIZZLE_IN_ORDER: u32 = (1 << 3 | 2 << 6 | 3 << 9) << 1;
     /// Endian field: swap the bytes of each 32-bit word.
     pub const ENDIAN_8_IN_32: u32 = 2;
     /// Endian field: bytes in memory order.
@@ -394,6 +406,8 @@ enum Texels {
     },
     /// From a straight image.
     Straight { pitch: u32, buffer: PhysicalBuffer },
+    /// Opaque DXT1 blocks.
+    Blocks { pitch: u32, buffer: PhysicalBuffer },
     /// A render target: texels as a resolve writes them, transparent black
     /// until one does. A scene target is drawn with a depth buffer and holds
     /// premultiplied texels, another straight ones.
@@ -409,6 +423,8 @@ enum TexelLayout {
     /// with destination format [`value::RESOLVE_DESTINATION_FORMAT`] writes
     /// them: bytes B, G, R, A in address order.
     Tiled { pitch_tiles: u32 },
+    /// Rows of DXT1 blocks, their words big-endian, `pitch` texels apart.
+    Blocks { pitch: u32 },
 }
 
 /// Where a draw samples a texture and what its pixel program does with
@@ -432,6 +448,13 @@ impl Texture {
             AlphaMode::Straight => Texels::Straight { pitch, buffer: upload(&image, pitch, |pixel| pixel)? },
         };
         Ok(Self { width, height, texels })
+    }
+
+    fn compressed(picture: &Dxt1) -> Result<Self, TextureError> {
+        let (width, height) = (picture.width().get(), picture.height().get());
+        let pitch = width.next_multiple_of(BLOCK_PITCH_TEXELS);
+        let buffer = upload_blocks(picture, pitch)?;
+        Ok(Self { width, height, texels: Texels::Blocks { pitch, buffer } })
     }
 
     fn target(width: NonZeroU32, height: NonZeroU32, scene: bool) -> Result<Self, TextureError> {
@@ -483,6 +506,8 @@ impl Texture {
                 (buffer, TexelLayout::Linear { pitch: *pitch }, TexelConversion::Unchanged)
             }
             Texels::Straight { pitch, buffer } => (&*buffer, TexelLayout::Linear { pitch: *pitch }, straight_conversion),
+            // Opaque texels read the same either way.
+            Texels::Blocks { pitch, buffer } => (&*buffer, TexelLayout::Blocks { pitch: *pitch }, TexelConversion::Unchanged),
             Texels::Target { pitch_tiles, buffer, scene } => {
                 let conversion = if *scene { TexelConversion::Unchanged } else { straight_conversion };
                 (&*buffer, TexelLayout::Tiled { pitch_tiles: *pitch_tiles }, conversion)
@@ -501,6 +526,7 @@ impl Texture {
             Texels::Straight { pitch, buffer } => {
                 (&*buffer, TexelLayout::Linear { pitch: *pitch })
             }
+            Texels::Blocks { pitch, buffer } => (&*buffer, TexelLayout::Blocks { pitch: *pitch }),
             Texels::Target { pitch_tiles, buffer, .. } => {
                 (&*buffer, TexelLayout::Tiled { pitch_tiles: *pitch_tiles })
             }
@@ -524,6 +550,29 @@ fn upload(image: &Image, pitch: u32, convert: impl Fn(Rgba8) -> Rgba8) -> Result
         let start = row * pitch as usize;
         for (texel, &pixel) in words[start..start + width as usize].iter_mut().zip(source) {
             *texel = argb(convert(pixel));
+        }
+    }
+    Ok(buffer)
+}
+
+/// Copies DXT1 blocks to physical memory, a pair of words at a time: the
+/// processor writes them big-endian and the GPU reads them with its 8-in-16
+/// swap.
+fn upload_blocks(picture: &Dxt1, pitch: u32) -> Result<PhysicalBuffer, TextureError> {
+    let (width, height) = (picture.width().get(), picture.height().get());
+    let too_large = TextureError::TooLarge { width, height, max: MAX_TEXTURE_DIMENSION };
+    if width > MAX_TEXTURE_DIMENSION || height > MAX_TEXTURE_DIMENSION {
+        return Err(too_large);
+    }
+    let row = (width / BLOCK) as usize * BLOCK_WORDS / 2;
+    let stride = (pitch / BLOCK) as usize * BLOCK_WORDS / 2;
+    let bytes = (stride as u32 * (height / BLOCK) * TEXEL_BYTES).next_multiple_of(PAGE_BYTES);
+    let mut buffer = PhysicalBuffer::new(bytes, Caching::WriteCombined).ok_or(too_large)?;
+    let words = buffer.words();
+    for (at, source) in picture.words().chunks_exact(row * 2).enumerate() {
+        let start = at * stride;
+        for (out, pair) in words[start..start + row].iter_mut().zip(source.chunks_exact(2)) {
+            *out = u32::from(pair[0]) << 16 | u32::from(pair[1]);
         }
     }
     Ok(buffer)
@@ -562,15 +611,19 @@ fn texture_fetch_constant(source: TextureSource, width: u32, height: u32, sample
     // D3D's resolve (0x92134FF0) writes the destination texture's endian
     // field into the resolve's destination format, so tiled texels are
     // fetched with the endian of `RESOLVE_DESTINATION_FORMAT`: none.
-    let (layout, endian) = match source.layout {
-        TexelLayout::Linear { pitch } => ((pitch / PITCH_TEXELS) << fetch::PITCH_SHIFT, fetch::ENDIAN_8_IN_32),
-        TexelLayout::Tiled { pitch_tiles } => (fetch::TILED | pitch_tiles << fetch::PITCH_SHIFT, fetch::ENDIAN_NONE),
+    let linear = |pitch: u32| (pitch / PITCH_TEXELS) << fetch::PITCH_SHIFT;
+    let (layout, format, sampling) = match source.layout {
+        TexelLayout::Linear { pitch } => (linear(pitch), fetch::ENDIAN_8_IN_32 << fetch::ENDIAN_SHIFT | fetch::FORMAT_8_8_8_8, fetch::SAMPLING_BASE),
+        TexelLayout::Tiled { pitch_tiles } => (fetch::TILED | pitch_tiles << fetch::PITCH_SHIFT, fetch::ENDIAN_NONE << fetch::ENDIAN_SHIFT | fetch::FORMAT_8_8_8_8, fetch::SAMPLING_BASE),
+        // A block decodes with red first, where the words of the others have
+        // blue first.
+        TexelLayout::Blocks { pitch } => (linear(pitch), fetch::ENDIAN_8_IN_16 << fetch::ENDIAN_SHIFT | fetch::FORMAT_DXT1, fetch::SAMPLING_BASE & !fetch::SWIZZLE_MASK | fetch::SWIZZLE_IN_ORDER),
     };
     [
         layout | clamp | fetch::TYPE_TEXTURE,
-        source.address | endian << fetch::ENDIAN_SHIFT | fetch::FORMAT_8_8_8_8,
+        source.address | format,
         (width - 1) | (height - 1) << fetch::HEIGHT_SHIFT,
-        fetch::SAMPLING_BASE | filters,
+        sampling | filters,
         0,
         fetch::DIMENSION_2D,
     ]
@@ -1493,6 +1546,12 @@ fn resolve(commands: &mut Commands, surface: Surface, destination: ResolveDestin
 impl TextureStore for Gpu {
     fn create_texture(&mut self, image: Image) -> Result<TextureId, TextureError> {
         let texture = Texture::new(image)?;
+        self.textures_changed = true;
+        self.textures.insert(texture)
+    }
+
+    fn create_dxt1_texture(&mut self, picture: Dxt1) -> Result<TextureId, TextureError> {
+        let texture = Texture::compressed(&picture)?;
         self.textures_changed = true;
         self.textures.insert(texture)
     }
