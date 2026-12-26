@@ -145,6 +145,11 @@ impl Socket {
         let sock = Socket(s);
         #[cfg(xbox360_system)]
         sock.mark_insecure()?;
+        // A retail console that has been opened up needs the mark for a
+        // title's sockets too. Where the title lacks the privilege for it,
+        // the socket is left as it is.
+        #[cfg(not(xbox360_system))]
+        let _ = sock.mark_insecure();
         Ok(sock)
     }
 
@@ -153,7 +158,6 @@ impl Socket {
     // option 0x5801 (`SO_INSECURE` of the in-tree `xbox360-sys`, newer than
     // the vendored 0.1.0) lets one exchange plain traffic with any host. A connection that a marked listener accepts worked
     // without it.
-    #[cfg(xbox360_system)]
     fn mark_insecure(&self) -> io::Result<()> {
         const INSECURE: SocketOption = SocketOption(0x5801);
         self.set_option(SocketLevel::Socket, INSECURE, 1u32)
@@ -676,7 +680,12 @@ impl fmt::Debug for UdpSocket {
     }
 }
 
-/// Numeric-only host resolution (no DNS): parses "a.b.c.d".
+/// How long a name may take to look up.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+const WSAEINPROGRESS: i32 = 10036;
+
+/// The first address of a host: "a.b.c.d" as it is, a name by the console's
+/// name servers.
 pub struct LookupHost {
     addr: Option<SocketAddr>,
 }
@@ -688,10 +697,47 @@ impl Iterator for LookupHost {
     }
 }
 
+fn lookup_name(host: &str) -> io::Result<Ipv4Addr> {
+    ensure_net_init()?;
+    let mut name = [0u8; 256];
+    if host.len() >= name.len() || host.as_bytes().contains(&0) {
+        return Err(io::const_error!(io::ErrorKind::InvalidInput, "not a host name"));
+    }
+    name[..host.len()].copy_from_slice(host.as_bytes());
+    let mut record: *mut xam::XnDns = crate::ptr::null_mut();
+    // SAFETY: `name` is NUL-terminated and `record` is a live local.
+    let code = unsafe {
+        xam::NetDll_XNetDnsLookup(CALLER, name.as_ptr(), crate::ptr::null_mut(), &mut record)
+    };
+    if code != 0 || record.is_null() {
+        return Err(io::Error::from_raw_os_error(code));
+    }
+    let started = crate::time::Instant::now();
+    let status = loop {
+        // SAFETY: the record lives until it is released, and the stack
+        // writes its status while it looks.
+        let status = unsafe { crate::ptr::read_volatile(&raw const (*record).status) };
+        if status != WSAEINPROGRESS || started.elapsed() > LOOKUP_TIMEOUT {
+            break status;
+        }
+        crate::thread::sleep(Duration::from_millis(20));
+    };
+    // SAFETY: the record is live, and the answer is complete once the status
+    // says so.
+    let answer = unsafe {
+        (status == 0 && (*record).count > 0).then(|| Ipv4Addr::from((*record).addresses[0].to_be_bytes()))
+    };
+    // SAFETY: the record came from the lookup and is not used again.
+    unsafe { xam::NetDll_XNetDnsRelease(CALLER, record) };
+    answer.ok_or_else(|| io::const_error!(io::ErrorKind::NotFound, "the name was not found"))
+}
+
 pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
     use crate::str::FromStr;
-    let ip = Ipv4Addr::from_str(host.trim()).map_err(|_| {
-        io::const_error!(io::ErrorKind::Unsupported, "DNS is not supported on xbox360")
-    })?;
+    let host = host.trim();
+    let ip = match Ipv4Addr::from_str(host) {
+        Ok(ip) => ip,
+        Err(_) => lookup_name(host)?,
+    };
     Ok(LookupHost { addr: Some(SocketAddr::V4(SocketAddrV4::new(ip, port))) })
 }

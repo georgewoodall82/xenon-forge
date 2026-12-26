@@ -1640,3 +1640,11 @@ import!(
     /// [`XamAvatarGetMetadataLocalUser`] does.
     pub XamAvatarGetAssets(metadata: *const u8, mask: u32, flags: u32, result: *mut u8, gpu: *mut u8, overlapped: *mut Overlapped) -> u32
 );
+
+import!(
+    /// Loads one of the console's avatar animations. `animation` is the
+    /// system's own animation structure (under 32 KiB), with the size of its
+    /// data buffer in the word at 22920 and the buffer's address in the word
+    /// after. Returns as [`XamAvatarGetMetadataLocalUser`] does.
+    pub XamAvatarLoadAnimation(id: *const [u8; 16], flags: u32, animation: *mut u8, overlapped: *mut Overlapped) -> u32
+);

@@ -1519,3 +1519,33 @@ crate::import_thunk!(
     lib = XAM,
     ordinal = 0x7D2
 );
+
+/// The record of a name lookup, `XNDNS`.
+#[repr(C)]
+pub struct XnDns {
+    /// `WSAEINPROGRESS` until the lookup ends, then 0 or a Winsock error.
+    pub status: i32,
+    /// How many of `addresses` are filled in.
+    pub count: u32,
+    pub addresses: [u32; 8],
+}
+
+crate::import_thunk!(
+    /// Starts looking `host` up and hands back the record that will hold the
+    /// answer, which [`NetDll_XNetDnsRelease`] frees. Returns 0 or an error.
+    pub NetDll_XNetDnsLookup(
+        caller: XnCaller,
+        host: *const u8,
+        event: *mut core::ffi::c_void,
+        result: *mut *mut XnDns,
+    ) -> i32,
+    lib = XAM,
+    ordinal = 0x043
+);
+
+crate::import_thunk!(
+    /// Frees the record of a name lookup.
+    pub NetDll_XNetDnsRelease(caller: XnCaller, result: *mut XnDns) -> i32,
+    lib = XAM,
+    ordinal = 0x044
+);
