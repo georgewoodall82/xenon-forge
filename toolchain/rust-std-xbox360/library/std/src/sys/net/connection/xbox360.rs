@@ -143,6 +143,9 @@ impl Socket {
             return Err(last_error());
         }
         let sock = Socket(s);
+        if matches!(ty, SocketType::Stream) {
+            sock.widen_receive_window();
+        }
         #[cfg(xbox360_system)]
         sock.mark_insecure()?;
         // A retail console that has been opened up needs the mark for a
@@ -161,6 +164,19 @@ impl Socket {
     fn mark_insecure(&self) -> io::Result<()> {
         const INSECURE: SocketOption = SocketOption(0x5801);
         self.set_option(SocketLevel::Socket, INSECURE, 1u32)
+    }
+
+    // A connection takes in at most one receive buffer each round trip, and the
+    // console's default of 16 KB holds a server across the Internet to about
+    // 100 KB/s. It has to be set before connecting. Where the stack refuses a
+    // size, a smaller one is tried, then the default is left.
+    fn widen_receive_window(&self) {
+        for bytes in [256 << 10, 192 << 10, 128 << 10, 96 << 10, 64 << 10] {
+            let bytes: i32 = bytes;
+            if self.set_option(SocketLevel::Socket, SocketOption::SO_RCVBUF, bytes).is_ok() {
+                break;
+            }
+        }
     }
 
     fn set_option<T>(&self, level: SocketLevel, option: SocketOption, value: T) -> io::Result<()> {
