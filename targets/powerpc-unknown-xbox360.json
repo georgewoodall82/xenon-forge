@@ -9,7 +9,7 @@
   "env": "",
   "vendor": "unknown",
   "cpu": "ppc",
-  "features": "+hard-float",
+  "features": "+hard-float,+fsqrt,+stfiwx",
   "linker": "rust-lld",
   "linker-flavor": "gnu-lld",
   "panic-strategy": "abort",
