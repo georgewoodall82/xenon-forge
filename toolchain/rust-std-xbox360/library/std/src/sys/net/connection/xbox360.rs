@@ -259,14 +259,18 @@ impl Socket {
         }
         self.set_nonblocking(true)?;
         let result = match self.connect(addr) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait_connected(timeout),
+            // Winsock ignores the descriptor count given to `select`.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait_connected(timeout, 1),
+            // Xenia on Linux passes the host's EINPROGRESS (115) through, and
+            // its `select` then looks only at descriptors below the count.
+            Err(e) if e.raw_os_error() == Some(115) => self.wait_connected(timeout, 1024),
             other => other,
         };
         self.set_nonblocking(false)?;
         result
     }
 
-    fn wait_connected(&self, timeout: Duration) -> io::Result<()> {
+    fn wait_connected(&self, timeout: Duration, count: i32) -> io::Result<()> {
         let mut writable = FdSet::new();
         writable.count = 1;
         writable.sockets[0] = self.0;
@@ -278,7 +282,7 @@ impl Socket {
         let ready = cvt(unsafe {
             xam::NetDll_select(
                 CALLER,
-                1,
+                count,
                 crate::ptr::null_mut(),
                 &mut writable,
                 &mut failed,
