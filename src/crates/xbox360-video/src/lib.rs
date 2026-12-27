@@ -638,6 +638,15 @@ mod console {
             words.iter().step_by(step).take(1024).filter(|&&word| word == BUFFER_MARK).count()
         }
 
+        /// Up to 1024 pixels sampled from the back buffer, without those that
+        /// still hold the mark of [`Self::mark_back_buffer`]. Call once the
+        /// GPU has finished a frame that is held there.
+        pub fn back_samples(&mut self) -> impl Iterator<Item = u32> + '_ {
+            let words = self.buffers[self.back].memory.words();
+            let step = (words.len() / 1024).max(1);
+            words.iter().step_by(step).take(1024).copied().filter(|&word| word != BUFFER_MARK)
+        }
+
         /// The command ring, to observe GPU progress.
         pub fn ring(&self) -> &Ring {
             &self.ring

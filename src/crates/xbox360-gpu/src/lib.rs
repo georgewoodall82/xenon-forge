@@ -14,6 +14,8 @@ extern crate alloc;
 extern crate std;
 
 mod edram;
+#[cfg(any(target_os = "xbox360", test))]
+mod quads;
 pub mod shader;
 
 pub use self::edram::Samples;
@@ -22,6 +24,14 @@ pub use self::edram::Samples;
 mod renderer;
 
 #[cfg(target_os = "xbox360")]
+pub use self::renderer::Changes;
+#[cfg(target_os = "xbox360")]
 pub use self::renderer::Gpu;
 #[cfg(target_os = "xbox360")]
 pub use self::renderer::GpuError;
+#[cfg(target_os = "xbox360")]
+pub use self::renderer::QuadSplit;
+#[cfg(target_os = "xbox360")]
+pub use self::renderer::Renderer;
+#[cfg(target_os = "xbox360")]
+pub use self::renderer::Textures;

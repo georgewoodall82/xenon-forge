@@ -164,6 +164,31 @@ impl<T> TextureSlots<T> {
 
         Some(value)
     }
+
+    /// Puts `value` under `id`, which another `TextureSlots` gave out, and
+    /// returns what it replaces. With [`Self::take`], for a map that follows
+    /// that one's ids; such a map does not use [`Self::insert`].
+    pub fn place(&mut self, id: TextureId, value: T) -> Option<T> {
+        let index = id.slot() as usize;
+        if index >= self.slots.len() {
+            self.slots.resize_with(index + 1, || Slot { generation: 0, value: None });
+        }
+
+        let slot = &mut self.slots[index];
+        slot.generation = id.generation();
+        slot.value.replace(value)
+    }
+
+    /// Removes what [`Self::place`] put under `id`, leaving the slot to the
+    /// ids' owner.
+    pub fn take(&mut self, id: TextureId) -> Option<T> {
+        let slot = self.slots.get_mut(id.slot() as usize)?;
+        if slot.generation != id.generation() {
+            return None;
+        }
+
+        slot.value.take()
+    }
 }
 
 impl<T> Default for TextureSlots<T> {
@@ -224,6 +249,21 @@ mod tests {
 
         assert_ne!(next.slot(), id.slot());
         assert_eq!(slots.get(last), None);
+    }
+
+    #[test]
+    fn a_following_map_takes_the_owners_ids() {
+        let mut owner = TextureSlots::new();
+        let mut follower = TextureSlots::new();
+        let first = owner.insert(()).unwrap();
+        assert_eq!(follower.place(first, 'a'), None);
+        owner.remove(first);
+        let second = owner.insert(()).unwrap();
+
+        assert_eq!(follower.take(first), Some('a'));
+        assert_eq!(follower.place(second, 'b'), None);
+        assert_eq!(follower.get(first), None);
+        assert_eq!(follower.get(second), Some(&'b'));
     }
 
     #[test]

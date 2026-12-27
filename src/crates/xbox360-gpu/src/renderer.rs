@@ -25,6 +25,7 @@ use xbox360_draw::skin::SkinVertex;
 use xbox360_draw::texture::MAX_TEXTURE_DIMENSION;
 use xbox360_draw::texture::TextureSlots;
 use xbox360_draw::texture::TextureStore;
+use xbox360_sys::processor;
 use xbox360_video::Display;
 use xbox360_video::ShaderEpoch;
 use xbox360_video::ShaderOwner;
@@ -36,6 +37,7 @@ use xbox360_video::ring::type3;
 
 use crate::edram;
 use crate::edram::Samples;
+use crate::quads::quads;
 use crate::shader;
 use crate::shader::ShadowOutput;
 use crate::shader::TexelConversion;
@@ -324,6 +326,8 @@ enum Mode {
 enum Primitive {
     TriangleList = 4,
     RectList = 8,
+    /// D3D's `D3DPT_QUADLIST`.
+    QuadList = 13,
 }
 
 /// Texture coordinate of the center of a radial gradient on both axes.
@@ -819,7 +823,37 @@ enum VertexSource {
 }
 
 /// GPU renderer and texture store.
+///
+/// A program that sends its frames from another thread than the one that makes
+/// its textures takes the two apart with [`Gpu::split`].
 pub struct Gpu {
+    textures: Textures,
+    renderer: Renderer,
+}
+
+/// The textures and skins as the program makes them. Their memory is written
+/// here; a [`Renderer`] learns of them from [`Textures::take_changes`].
+#[derive(Default)]
+pub struct Textures {
+    /// The ids given out, and whether each is a render target.
+    textures: TextureSlots<bool>,
+    skins: TextureSlots<()>,
+    changes: Changes,
+}
+
+/// What [`Textures`] has made and destroyed, for a [`Renderer`] to take over.
+#[derive(Default)]
+pub struct Changes(Vec<Change>);
+
+enum Change {
+    Texture(TextureId, Texture),
+    NoTexture(TextureId),
+    Skin(TextureId, SkinMesh),
+    NoSkin(TextureId),
+}
+
+/// Sends frames to the GPU, drawing with the textures it has been given.
+pub struct Renderer {
     textures: TextureSlots<Texture>,
     skins: TextureSlots<SkinMesh>,
     arenas: [PhysicalBuffer; 2],
@@ -845,6 +879,18 @@ pub struct Gpu {
     color_program: Vec<u32>,
     /// Samples of each pixel of the frame. Render targets have one.
     samples: Samples,
+    /// Draw commands go as quad lists, cut as this says.
+    quads: Option<QuadSplit>,
+}
+
+/// Along which diagonal the GPU cuts the quad `a b c d` of a quad list into
+/// its two triangles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuadSplit {
+    /// Into `a b c` and `a c d`.
+    FirstThird,
+    /// Into `a b d` and `b c d`.
+    SecondFourth,
 }
 
 #[derive(Clone, Copy)]
@@ -855,6 +901,59 @@ struct LoadedPrograms {
 
 impl Gpu {
     pub fn new() -> Result<Self, GpuError> {
+        Ok(Self { textures: Textures::default(), renderer: Renderer::new()? })
+    }
+
+    /// The textures and the renderer on their own, to be used from different
+    /// threads. Hand each frame's [`Changes`] to the renderer before the frame.
+    pub fn split(mut self) -> (Textures, Renderer) {
+        self.renderer.apply(self.textures.take_changes());
+        (self.textures, self.renderer)
+    }
+
+    /// See [`Renderer::set_quads`].
+    pub fn set_quads(&mut self, quads: Option<QuadSplit>) {
+        self.renderer.set_quads(quads);
+    }
+
+    /// See [`Renderer::set_samples`].
+    pub fn set_samples(&mut self, samples: Samples) {
+        self.renderer.set_samples(samples);
+    }
+
+    /// See [`Renderer::render`].
+    pub fn render(&mut self, display: &mut Display, list: &DrawList) -> Result<(), GpuError> {
+        self.renderer.apply(self.textures.take_changes());
+        self.renderer.render(display, list)
+    }
+
+    /// See [`Renderer::render_unshown`].
+    pub fn render_unshown(&mut self, display: &mut Display, list: &DrawList) -> Result<(), GpuError> {
+        self.renderer.apply(self.textures.take_changes());
+        self.renderer.render_unshown(display, list)
+    }
+}
+
+impl Textures {
+    /// What has changed since the last call, in order.
+    pub fn take_changes(&mut self) -> Changes {
+        if !self.changes.0.is_empty() {
+            // The texels are write-combined: they must reach memory before
+            // another processor can submit draws that read them.
+            processor::sync();
+        }
+        core::mem::take(&mut self.changes)
+    }
+
+    fn add(&mut self, texture: Texture) -> Result<TextureId, TextureError> {
+        let id = self.textures.insert(texture.is_target())?;
+        self.changes.0.push(Change::Texture(id, texture));
+        Ok(id)
+    }
+}
+
+impl Renderer {
+    fn new() -> Result<Self, GpuError> {
         let arena = || PhysicalBuffer::new(ARENA_BYTES, Caching::WriteCombined).ok_or(GpuError::OutOfMemory);
         Ok(Self {
             textures: TextureSlots::new(),
@@ -877,7 +976,49 @@ impl Gpu {
             },
             color_program: shader::color_pixel_program(),
             samples: Samples::One,
+            quads: Some(QuadSplit::FirstThird),
         })
+    }
+
+    /// Takes over what the textures' owner changed. Call it with the GPU done
+    /// with earlier frames, or before the next one is sent: what it replaces is
+    /// freed when that frame is drawn.
+    pub fn apply(&mut self, changes: Changes) {
+        for change in changes.0 {
+            match change {
+                Change::Texture(id, texture) => {
+                    if let Some(old) = self.textures.place(id, texture) {
+                        self.retired.push((self.frame, old));
+                    }
+                }
+                Change::NoTexture(id) => {
+                    if let Some(old) = self.textures.take(id) {
+                        self.retired.push((self.frame, old));
+                    }
+                }
+                Change::Skin(id, mesh) => {
+                    if let Some(old) = self.skins.place(id, mesh) {
+                        self.retired_skins.push((self.frame, old));
+                    }
+                }
+                Change::NoSkin(id) => {
+                    if let Some(old) = self.skins.take(id) {
+                        self.retired_skins.push((self.frame, old));
+                    }
+                }
+            }
+            self.textures_changed = true;
+        }
+    }
+
+    /// Draws flat and mesh commands as quad lists, which store two thirds as
+    /// many vertices as triangle lists, or with `None` as triangle lists. The
+    /// split has to be the GPU's: with the other one, shapes that are not
+    /// parallelograms come out wrong. The console cuts
+    /// [`QuadSplit::FirstThird`], which is what is used at first. Xenia Canary
+    /// cuts [`QuadSplit::SecondFourth`].
+    pub fn set_quads(&mut self, quads: Option<QuadSplit>) {
+        self.quads = quads;
     }
 
     /// Draws the frames that follow with `samples` of each pixel, which
@@ -905,7 +1046,8 @@ impl Gpu {
     }
 
     fn draw_frame(&mut self, display: &mut Display, list: &DrawList) -> Result<(), GpuError> {
-        let vertices_of = |commands: &[DrawCommand]| -> usize { commands.iter().map(|command| list.command_triangles(command).len() * 3).sum() };
+        // At most: a quad holds one triangle or two.
+        let triangles_of = |commands: &[DrawCommand]| -> usize { commands.iter().map(|command| list.command_triangles(command).len()).sum() };
         // Each surface takes a clear rect and resolve corners from the arena.
         let surface_vertices = CLEAR_VERTICES + RESOLVE_ARENA_VERTICES;
         // The frame is drawn in as many bands as it takes, its vertices
@@ -917,15 +1059,24 @@ impl Gpu {
         let samples = self.samples;
         let band_height = samples.band_height(width, TILE_EDGE);
         let bands = height.div_ceil(band_height) as usize;
-        let mut needed = vertices_of(list.commands()) + bands * surface_vertices;
+        let mut triangles = triangles_of(list.commands());
+        let mut surfaces = bands;
         for pass in list.target_passes() {
             if let Some(target) = self.textures.get(pass.target()).and_then(Texture::target_layout) {
-                needed += target.bands() as usize * (vertices_of(list.pass_commands(pass)) + surface_vertices);
+                triangles += target.bands() as usize * triangles_of(list.pass_commands(pass));
+                surfaces += target.bands() as usize;
             }
         }
         let pose_words: usize = list.poses().iter().map(pose_dwords).sum();
-        if (needed * shader::VERTEX_DWORDS as usize + pose_words) * 4 > ARENA_BYTES as usize {
-            return Err(GpuError::TooManyTriangles { triangles: needed / 3 });
+        let fits = |corners: usize| {
+            let needed = triangles * corners + surfaces * surface_vertices;
+            (needed * shader::VERTEX_DWORDS as usize + pose_words) * 4 <= ARENA_BYTES as usize
+        };
+        // A quad holds one triangle or two, so at worst it takes four vertices
+        // for each. A frame that only fits as triangles goes as triangles.
+        let quads = self.quads.filter(|_| fits(4));
+        if quads.is_none() && !fits(3) {
+            return Err(GpuError::TooManyTriangles { triangles: triangles + surfaces * surface_vertices / 3 });
         }
 
         let epoch = display.claim_shaders(self.owner);
@@ -991,6 +1142,7 @@ impl Gpu {
             vertices: &mut vertices,
             arena: arena_address,
             list,
+            quads,
         };
 
         let mut drew_target = false;
@@ -1170,6 +1322,7 @@ struct PassContext<'a, 'r, 'p> {
     vertices: &'a mut Arena<'a>,
     arena: u32,
     list: &'a DrawList,
+    quads: Option<QuadSplit>,
 }
 
 impl PassContext<'_, '_, '_> {
@@ -1193,7 +1346,7 @@ impl PassContext<'_, '_, '_> {
         }
         let depth = if surface.depth { value::DEPTH_CONTROL_CLEAR } else { value::DEPTH_CONTROL_2D };
         let vertices = VertexSource::Arena { address: self.arena, first };
-        draw(self.commands, self.programs, PixelProgram::Color, vertices, CLEAR_VERTICES, BLEND_REPLACE, ColorWriteMask::ALL, depth, None, window);
+        draw(self.commands, self.programs, PixelProgram::Color, vertices, Primitive::TriangleList, CLEAR_VERTICES, BLEND_REPLACE, ColorWriteMask::ALL, depth, None, window);
     }
 
     /// Draws `draw_commands` moved up by `top` rows, clipped to `window`. A
@@ -1212,6 +1365,7 @@ impl PassContext<'_, '_, '_> {
         placed: &mut [Option<(usize, usize)>],
     ) {
         let source = self.list.vertices();
+        let depths = self.list.depths();
         let shift = top as f32;
         // Whether the skin program is in place of the vertex program.
         let mut skinning = false;
@@ -1285,6 +1439,7 @@ impl PassContext<'_, '_, '_> {
                 }
             };
 
+            let primitive = if self.quads.is_some() && command.skin().is_none() { Primitive::QuadList } else { Primitive::TriangleList };
             let (vertices, count) = match command.skin() {
                 Some(skin) => {
                     let (Some(mesh), Some(&pose)) = (self.skins.get(skin.skin.0), self.poses.get(skin.pose as usize)) else {
@@ -1311,16 +1466,27 @@ impl PassContext<'_, '_, '_> {
                     }
                     let (first, count) = placed.get(ordinal).copied().flatten().unwrap_or_else(|| {
                         let first = self.vertices.vertex_count();
-                        for triangle in self.list.command_triangles(command) {
-                            for &index in triangle {
-                                let vertex = source[index as usize];
-                                let moved = Vertex {
-                                    position: [vertex.position[0], vertex.position[1] - shift],
-                                    uv: [vertex.uv[0] - center[0], vertex.uv[1] - center[1]],
-                                    ..vertex
-                                };
-                                self.vertices.push(&moved, self.list.depths()[index as usize]);
-                            }
+                        let arena = &mut *self.vertices;
+                        let mut push = |index: u32| {
+                            let vertex = source[index as usize];
+                            let moved = Vertex {
+                                position: [vertex.position[0], vertex.position[1] - shift],
+                                uv: [vertex.uv[0] - center[0], vertex.uv[1] - center[1]],
+                                ..vertex
+                            };
+                            arena.push(&moved, depths[index as usize]);
+                        };
+                        let triangles = self.list.command_triangles(command);
+                        match self.quads {
+                            Some(split) => quads(triangles, |mut quad| {
+                                // Turned by one, the other diagonal is the
+                                // one the triangles share.
+                                if split == QuadSplit::SecondFourth {
+                                    quad.rotate_left(1);
+                                }
+                                quad.into_iter().for_each(&mut push);
+                            }),
+                            None => triangles.iter().flatten().copied().for_each(push),
                         }
                         let count = self.vertices.vertex_count() - first;
                         if let Some(slot) = placed.get_mut(ordinal) {
@@ -1332,7 +1498,7 @@ impl PassContext<'_, '_, '_> {
                 }
             };
             let clip = command.clip().map(|clip| ClipRect { top: clip.top - top as i32, bottom: clip.bottom - top as i32, ..clip });
-            draw(self.commands, self.programs, pixel, vertices, count, blend(mode, destination), command.color_write(), depth, clip, window);
+            draw(self.commands, self.programs, pixel, vertices, primitive, count, blend(mode, destination), command.color_write(), depth, clip, window);
         }
         if skinning {
             self.end_skinning();
@@ -1470,6 +1636,7 @@ fn draw(
     programs: &mut Programs,
     pixel: PixelProgram,
     vertices: VertexSource,
+    primitive: Primitive,
     count: usize,
     blend_value: u32,
     color_write: ColorWriteMask,
@@ -1490,7 +1657,7 @@ fn draw(
     // moved with the window offset as the vertices are.
     commands.registers(register::WINDOW_SCISSOR, &[top_left, bottom_right]);
     vertex_source(commands, vertices, count);
-    commands.packet(opcode::DRAW, &[0, draw_control(count as u32, Primitive::TriangleList)]);
+    commands.packet(opcode::DRAW, &[0, draw_control(count as u32, primitive)]);
 }
 
 /// Copy `surface` to `destination` (D3D's resolve, 0x92134FF0, writes the
@@ -1543,58 +1710,83 @@ fn resolve(commands: &mut Commands, surface: Surface, destination: ResolveDestin
     commands.packet(opcode::STATE_3B, &[value::STATE_3B_END]);
 }
 
-impl TextureStore for Gpu {
+impl TextureStore for Textures {
     fn create_texture(&mut self, image: Image) -> Result<TextureId, TextureError> {
-        let texture = Texture::new(image)?;
-        self.textures_changed = true;
-        self.textures.insert(texture)
+        self.add(Texture::new(image)?)
     }
 
     fn create_dxt1_texture(&mut self, picture: Dxt1) -> Result<TextureId, TextureError> {
-        let texture = Texture::compressed(&picture)?;
-        self.textures_changed = true;
-        self.textures.insert(texture)
+        self.add(Texture::compressed(&picture)?)
     }
 
     fn update_texture(&mut self, id: TextureId, image: Image) -> Result<(), TextureError> {
-        let slot = self.textures.get_mut(id).ok_or(TextureError::UnknownTexture { id })?;
-        if slot.is_target() {
+        let target = *self.textures.get(id).ok_or(TextureError::UnknownTexture { id })?;
+        if target {
             return Err(TextureError::RenderTarget { id });
         }
 
-        let old = core::mem::replace(slot, Texture::new(image)?);
-        self.retired.push((self.frame, old));
-        self.textures_changed = true;
+        self.changes.0.push(Change::Texture(id, Texture::new(image)?));
         Ok(())
     }
 
     fn create_target(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<TextureId, TextureError> {
-        let texture = Texture::target(width, height, false)?;
-        self.textures_changed = true;
-        self.textures.insert(texture)
+        self.add(Texture::target(width, height, false)?)
     }
 
     fn create_scene_target(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<TextureId, TextureError> {
-        let texture = Texture::target(width, height, true)?;
-        self.textures_changed = true;
-        self.textures.insert(texture)
+        self.add(Texture::target(width, height, true)?)
     }
 
     fn destroy_texture(&mut self, id: TextureId) -> Result<(), TextureError> {
-        let texture = self.textures.remove(id).ok_or(TextureError::UnknownTexture { id })?;
-        self.retired.push((self.frame, texture));
+        self.textures.remove(id).ok_or(TextureError::UnknownTexture { id })?;
+        self.changes.0.push(Change::NoTexture(id));
         Ok(())
     }
 
     fn create_skin(&mut self, vertices: &[SkinVertex]) -> Result<SkinId, TextureError> {
         let mesh = SkinMesh::new(vertices)?;
-        self.textures_changed = true;
-        self.skins.insert(mesh).map(SkinId)
+        let id = self.skins.insert(())?;
+        self.changes.0.push(Change::Skin(id, mesh));
+        Ok(SkinId(id))
     }
 
     fn destroy_skin(&mut self, id: SkinId) -> Result<(), TextureError> {
-        let mesh = self.skins.remove(id.0).ok_or(TextureError::UnknownTexture { id: id.0 })?;
-        self.retired_skins.push((self.frame, mesh));
+        self.skins.remove(id.0).ok_or(TextureError::UnknownTexture { id: id.0 })?;
+        self.changes.0.push(Change::NoSkin(id.0));
         Ok(())
+    }
+}
+
+impl TextureStore for Gpu {
+    fn create_texture(&mut self, image: Image) -> Result<TextureId, TextureError> {
+        self.textures.create_texture(image)
+    }
+
+    fn create_dxt1_texture(&mut self, picture: Dxt1) -> Result<TextureId, TextureError> {
+        self.textures.create_dxt1_texture(picture)
+    }
+
+    fn update_texture(&mut self, id: TextureId, image: Image) -> Result<(), TextureError> {
+        self.textures.update_texture(id, image)
+    }
+
+    fn create_target(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<TextureId, TextureError> {
+        self.textures.create_target(width, height)
+    }
+
+    fn create_scene_target(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<TextureId, TextureError> {
+        self.textures.create_scene_target(width, height)
+    }
+
+    fn destroy_texture(&mut self, id: TextureId) -> Result<(), TextureError> {
+        self.textures.destroy_texture(id)
+    }
+
+    fn create_skin(&mut self, vertices: &[SkinVertex]) -> Result<SkinId, TextureError> {
+        self.textures.create_skin(vertices)
+    }
+
+    fn destroy_skin(&mut self, id: SkinId) -> Result<(), TextureError> {
+        self.textures.destroy_skin(id)
     }
 }

@@ -46,6 +46,9 @@ pub struct PhysicalBuffer {
     allocator: PhysicalAllocator,
 }
 
+// SAFETY: the buffer owns its allocation, which any thread may use and free.
+unsafe impl Send for PhysicalBuffer {}
+
 impl PhysicalBuffer {
     const PAGE_BYTES: usize = 0x1000;
 
