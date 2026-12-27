@@ -12,9 +12,14 @@ use super::memory::PhysicalBuffer;
 /// Ring write pointer register, in dwords from the ring base.
 const RING_WRITE_POINTER: u16 = 0x1c5;
 
-/// Ring size of D3D's default.
-const RING_BYTES: u32 = 0x8000;
+/// Ring size. Commands go straight into it, so it holds several frames of
+/// them: once it is full the CPU waits for the GPU. D3D's ring is 32 KiB,
+/// but it only points at a 2 MiB buffer of commands.
+const RING_BYTES: u32 = 0x10_0000;
 const RING_DWORDS: u32 = RING_BYTES / 4;
+/// How often the GPU writes back its read pointer: log2 of the quadwords
+/// read in between, what D3D gives its 32 KiB ring.
+const READ_POINTER_BLOCK: u32 = 6;
 
 /// The submission granule: D3D pads every submission to 32 bytes.
 const GRANULE_DWORDS: u32 = 8;
@@ -106,7 +111,7 @@ impl Ring {
         // SAFETY: both buffers stay allocated until `Drop` detaches them.
         unsafe {
             VdInitializeRingBuffer(commands.physical().0, RING_DWORDS.ilog2() - 1);
-            VdEnableRingBufferRPtrWriteBack(writeback.physical().0 + READ_POINTER_OFFSET, (RING_BYTES >> 9).ilog2());
+            VdEnableRingBufferRPtrWriteBack(writeback.physical().0 + READ_POINTER_OFFSET, READ_POINTER_BLOCK);
             VdSetSystemCommandBufferGpuIdentifierAddress(writeback.virtual_address(SWAP_IDENTIFIER_OFFSET));
         }
         let mut ring = Self { commands, writeback, write: 0, read: 0, fence: 0 };
