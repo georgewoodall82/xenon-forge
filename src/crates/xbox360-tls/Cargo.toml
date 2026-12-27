@@ -1,0 +1,27 @@
+[package]
+name = "xbox360-tls"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+description = "TLS client connections over a TcpStream, in pure Rust, for HTTPS on the Xbox 360"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/landaire/xenon-forge"
+keywords = ["xbox360", "xenon", "tls", "https"]
+categories = ["network-programming"]
+exclude = ["BUCK"]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = { version = "=0.1.0-pre.0" }
+webpki-roots = "1"
+# Supplied with random bytes on the console only: see src/random.rs.
+getrandom = { version = "0.4", default-features = false }
+
+[target.'cfg(target_os = "xbox360")'.dependencies]
+xbox360-sys = { path = "../xbox360-sys", version = "0.2.0" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(xbox360_docs)', 'cfg(target_os, values("xbox360"))'] }

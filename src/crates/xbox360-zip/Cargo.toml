@@ -1,0 +1,21 @@
+[package]
+name = "xbox360-zip"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Reads ZIP files and unpacks their entries as a stream, to disk, in pure Rust"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/landaire/xenon-forge"
+keywords = ["xbox360", "xenon", "zip"]
+categories = ["compression"]
+exclude = ["BUCK"]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+crc32fast = { version = "1", default-features = false, features = ["std"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(xbox360_docs)', 'cfg(target_os, values("xbox360"))'] }

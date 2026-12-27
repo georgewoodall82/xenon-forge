@@ -1,0 +1,15 @@
+rust_library(
+    name = "xbox360-tls",
+    srcs = glob(["src/**/*.rs"]),
+    crate = "xbox360_tls",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["PUBLIC"],
+    deps = [
+        "//src/crates/xbox360-sys:xbox360-sys",
+        "//third-party/rust:getrandom",
+        "//third-party/rust:rustls",
+        "//third-party/rust:rustls-rustcrypto",
+        "//third-party/rust:webpki-roots",
+    ],
+)

@@ -1,1 +1,7 @@
 buildscript.run = true
+
+# This system has no backend in getrandom: the one in
+# src/crates/xbox360-tls/src/random.rs supplies the bytes.
+[[rustc_flags_select]]
+"xbox360//platforms:target[xbox]" = ["--cfg=getrandom_backend=\"custom\""]
+"DEFAULT" = []
