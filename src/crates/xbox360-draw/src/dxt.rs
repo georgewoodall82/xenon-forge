@@ -121,19 +121,25 @@ fn fit(pixels: &[[i32; 3]; 16], a: [i32; 3], b: [i32; 3]) -> Fit {
         core::mem::swap(&mut first, &mut second);
     }
     let colours = palette(first, second);
-    // Two equal colours leave only the first index clear of the clear one.
-    let usable = if first == second { 1 } else { 4 };
+    // The four lie on a line from the second to the first, a third apart, so
+    // the nearest is found by how far along it a pixel is.
+    let [far, near, ..] = colours;
+    let axis: [i32; 3] = core::array::from_fn(|c| far[c] - near[c]);
+    let length: i32 = axis.iter().map(|a| a * a).sum();
     let (mut indices, mut error) = (0, 0);
     for (at, pixel) in pixels.iter().enumerate() {
-        let (mut best, mut least) = (0, i32::MAX);
-        for (index, colour) in colours.iter().enumerate().take(usable) {
-            let distance: i32 = (0..3).map(|c| (pixel[c] - colour[c]) * (pixel[c] - colour[c])).sum();
-            if distance < least {
-                (best, least) = (index as u32, distance);
-            }
-        }
+        // Two equal colours leave only the first index clear of the clear one.
+        let best = if first == second {
+            0
+        } else {
+            let along = 6 * ((pixel[0] - near[0]) * axis[0] + (pixel[1] - near[1]) * axis[1] + (pixel[2] - near[2]) * axis[2]);
+            // The index of the second colour, the thirds, then the first.
+            let step = usize::from(along > length) + usize::from(along > 3 * length) + usize::from(along > 5 * length);
+            [1, 3, 2, 0][step]
+        };
+        let colour = colours[best as usize];
         indices |= best << (at * 2);
-        error += least;
+        error += (0..3).map(|c| (pixel[c] - colour[c]) * (pixel[c] - colour[c])).sum::<i32>();
     }
     Fit { colours: [first, second], indices, error }
 }
