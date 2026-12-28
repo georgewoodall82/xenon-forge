@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::{CipherSuite, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 #[cfg(target_os = "xbox360")]
 mod random;
@@ -22,9 +22,12 @@ fn config() -> Arc<ClientConfig> {
     CONFIG
         .get_or_init(|| {
             let mut provider = rustls_rustcrypto::provider();
-            // Servers mostly follow the client's order. In software ChaCha20
-            // is several times faster than AES-GCM, and no processor this
-            // runs on has AES instructions.
+            // In software ChaCha20 is several times faster than AES-GCM, and
+            // no processor this runs on has AES instructions. Many servers
+            // follow the client's order; some take AES-256 whenever it is
+            // offered, so for TLS 1.3 it is not. AES-128 stays, which every
+            // server has.
+            provider.cipher_suites.retain(|suite| suite.suite() != CipherSuite::TLS13_AES_256_GCM_SHA384);
             provider.cipher_suites.sort_by_key(|suite| !format!("{:?}", suite.suite()).contains("CHACHA20"));
             let provider = Arc::new(provider);
             let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
@@ -153,6 +156,13 @@ mod tests {
     fn offers_chacha20_first() {
         let first = config().crypto_provider().cipher_suites[0].suite();
         assert!(format!("{first:?}").contains("CHACHA20"));
+    }
+
+    #[test]
+    fn does_not_offer_aes_256_for_tls_13() {
+        let offered: Vec<_> = config().crypto_provider().cipher_suites.iter().map(|suite| suite.suite()).collect();
+        assert!(!offered.contains(&CipherSuite::TLS13_AES_256_GCM_SHA384));
+        assert!(offered.contains(&CipherSuite::TLS13_AES_128_GCM_SHA256));
     }
 
     #[test]

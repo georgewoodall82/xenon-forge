@@ -43,10 +43,13 @@ fn cvt(r: i32) -> io::Result<usize> {
 /// code of the first call that fails, or 0.
 fn start_network() -> i32 {
     // XNetStartupParams: cfgSizeOfStruct = 0x0D,
-    // cfgFlags = XNET_STARTUP_BYPASS_SECURITY (0x01).
+    // cfgFlags = XNET_STARTUP_BYPASS_SECURITY (0x01), and
+    // cfgSockMaxStreamSockets = 64, so that a program can hold many
+    // connections at once. Zero leaves the rest at their defaults.
     let mut params = [0u8; 16];
     params[0] = 0x0D;
     params[1] = 0x01;
+    params[3] = 64;
     // SAFETY: `params` is a live local of the size the call reads.
     let code = unsafe { xam::NetDll_XNetStartup(CALLER, params.as_ptr()) };
     if code != 0 {
