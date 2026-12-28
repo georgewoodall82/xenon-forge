@@ -3,7 +3,7 @@
 //! seals the hashes.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -21,6 +21,9 @@ const SUBPART: usize = (BLOCKS_PER_SUBPART * BLOCK) as usize;
 /// A part that is full: its data and its lists of hashes.
 const PART_BYTES: u64 = (BLOCKS_PER_PART + SUBPARTS_PER_PART + 1) * BLOCK;
 const EMPTY_HEADER: &[u8] = include_bytes!("empty_live.bin");
+/// How much of a part gathers before it is written. Few large writes keep a
+/// drive that is also being read from moving back and forth.
+const GATHERED: usize = 4 << 20;
 /// The most an icon in a header may weigh.
 pub const MAX_ICON: usize = 0x4000;
 const GAME_ON_DEMAND: u32 = 0x7000;
@@ -68,7 +71,7 @@ pub struct PackageWriter {
     folder: PathBuf,
     /// What has not made up a subpart yet.
     held: Vec<u8>,
-    part: Option<(File, Hashes)>,
+    part: Option<(BufWriter<File>, Hashes)>,
     subparts: u64,
     parts: u64,
     length: u64,
@@ -91,7 +94,7 @@ impl PackageWriter {
 
     fn subpart(&mut self) -> io::Result<()> {
         if self.part.is_none() {
-            let mut file = File::create(part_path(&self.folder, self.parts))?;
+            let mut file = BufWriter::with_capacity(GATHERED, File::create(part_path(&self.folder, self.parts))?);
             // Room for the list, which is known once the part is full.
             file.write_all(&[0; BLOCK as usize])?;
             self.part = Some((file, Hashes::new()));
@@ -121,7 +124,8 @@ impl PackageWriter {
         if let Some((mut file, master)) = self.part.take() {
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&master.bytes)?;
-            file.sync_all()?;
+            file.flush()?;
+            file.get_ref().sync_all()?;
             self.parts += 1;
         }
         Ok(())
@@ -302,7 +306,8 @@ mod tests {
     #[test]
     fn makes_a_package_that_reads_back_and_is_sealed() {
         let folder = std::env::temp_dir().join(format!("xbox360-god-{}", std::process::id()));
-        let partition = test_image::partition(3 * 1024 * 1024 + 123);
+        // Enough subparts that the part is written in several goes.
+        let partition = test_image::partition(13 * 1024 * 1024 + 123);
         let mut writer = PackageWriter::new(&folder).unwrap();
         for piece in partition.chunks(70_001) {
             writer.write_all(piece).unwrap();
