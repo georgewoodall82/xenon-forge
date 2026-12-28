@@ -1,0 +1,20 @@
+[package]
+name = "xbox360-god"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Turns an Xbox disc image into a Games on Demand package, or lists its files, in pure Rust"
+license = "MIT"
+repository = "https://github.com/landaire/xenon-forge"
+keywords = ["xbox360", "xenon", "iso", "god"]
+categories = ["filesystem"]
+exclude = ["BUCK"]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+sha1 = { version = "0.10", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(xbox360_docs)', 'cfg(target_os, values("xbox360"))'] }

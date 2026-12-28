@@ -1,0 +1,20 @@
+[package]
+name = "xbox360-7z"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Unpacks a 7z archive into a folder, in pure Rust, safely for the console's drives"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/landaire/xenon-forge"
+keywords = ["xbox360", "xenon", "7z"]
+categories = ["compression"]
+exclude = ["BUCK"]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+sevenz-rust2 = { version = "0.30", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(xbox360_docs)', 'cfg(target_os, values("xbox360"))'] }

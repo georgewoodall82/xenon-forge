@@ -1,0 +1,11 @@
+rust_library(
+    name = "xbox360-7z",
+    srcs = glob(["src/**/*.rs"]),
+    crate = "xbox360_7z",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["PUBLIC"],
+    deps = [
+        "//third-party/rust:sevenz-rust2",
+    ],
+)
