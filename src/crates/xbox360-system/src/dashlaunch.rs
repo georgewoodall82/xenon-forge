@@ -1,5 +1,7 @@
-//! DashLaunch runtime state.
+//! DashLaunch runtime state and options.
 
+use core::ffi::CStr;
+use core::ffi::c_char;
 use core::num::NonZeroU32;
 
 use crate::console::kernel_version;
@@ -57,5 +59,57 @@ impl LaunchData {
         let address = self.0.get() + offset;
         // SAFETY: fields of launch data stay mapped and have their natural alignment.
         unsafe { core::ptr::with_exposed_provenance::<u16>(address as usize).read_volatile() }
+    }
+}
+
+/// `launch.xex` export 9, `BOOL dlaunchGetOptValByName(char *name, DWORD *value)`.
+const GET_OPTION: Ordinal = match Ordinal::new(9) {
+    Some(ordinal) => ordinal,
+    None => panic!("ordinal 0"),
+};
+/// Export 10, `BOOL dlaunchSetOptValByName(char *name, DWORD *value)`.
+const SET_OPTION: Ordinal = match Ordinal::new(10) {
+    Some(ordinal) => ordinal,
+    None => panic!("ordinal 0"),
+};
+
+type OptionFn = unsafe extern "C" fn(*const c_char, *mut u32) -> u32;
+
+/// DashLaunch's options, by the names `launch.ini` gives them. Its option
+/// numbers change between releases, so they are not used.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    get: OptionFn,
+    set: OptionFn,
+}
+
+impl Options {
+    /// `None` when DashLaunch is not running, or is not of this kernel.
+    pub fn current() -> Option<Self> {
+        LaunchData::current()?;
+        // SAFETY: DashLaunch keeps launch.xex loaded while a plugin runs.
+        let module = unsafe { module_handle(c"launch.xex") }.ok()?;
+        let export = |ordinal| {
+            let address = resolve_export(module, ordinal).ok()?;
+            // SAFETY: these ordinals of a DashLaunch 3 launch.xex, checked for
+            // above, are functions of this signature.
+            Some(unsafe { core::mem::transmute::<*const (), OptionFn>(address.as_ptr()) })
+        };
+        Some(Self { get: export(GET_OPTION)?, set: export(SET_OPTION)? })
+    }
+
+    /// The value of the option `name`, `None` if there is no such option.
+    pub fn get(self, name: &CStr) -> Option<u32> {
+        let mut value = 0;
+        // SAFETY: `name` is NUL-terminated and `value` is live local storage.
+        let found = unsafe { (self.get)(name.as_ptr(), &mut value) };
+        (found != 0).then_some(value)
+    }
+
+    /// Sets the option `name` until the console restarts, and says whether it
+    /// was taken. `launch.ini` is left as it is.
+    pub fn set(self, name: &CStr, mut value: u32) -> bool {
+        // SAFETY: as in `get`.
+        unsafe { (self.set)(name.as_ptr(), &mut value) != 0 }
     }
 }

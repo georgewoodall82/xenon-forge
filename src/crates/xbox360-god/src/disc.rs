@@ -124,6 +124,8 @@ pub struct Disc {
     pub files: Vec<DiscFile>,
     /// Every folder, parents before what is in them.
     pub folders: Vec<Vec<String>>,
+    /// There is a `default.xex` or `default.xbe` to start it by.
+    pub bootable: bool,
 }
 
 fn le32(bytes: &[u8], at: usize) -> u32 {
@@ -183,12 +185,22 @@ impl Disc {
     /// Reads the game partition `volume`, which starts at its first byte and
     /// is `length` long.
     pub fn read<R: Read + Seek>(volume: &mut R, length: u64) -> io::Result<Disc> {
+        let disc = Self::read_any(volume, length)?;
+        if !disc.bootable {
+            return Err(bad("there is no game to start on this disc"));
+        }
+        Ok(disc)
+    }
+
+    /// As [`read`](Self::read), but takes a disc with nothing to start, whose
+    /// `execution` then says nothing.
+    pub fn read_any<R: Read + Seek>(volume: &mut R, length: u64) -> io::Result<Disc> {
         let mut head = [0; 28];
         read_at(volume, DESCRIPTOR, &mut head)?;
         if &head[..20] != MAGIC {
             return Err(bad("not an Xbox disc image"));
         }
-        let mut disc = Disc { execution: Execution::default(), original: false, used: DESCRIPTOR + SECTOR, files: Vec::new(), folders: Vec::new() };
+        let mut disc = Disc { execution: Execution::default(), original: false, used: DESCRIPTOR + SECTOR, files: Vec::new(), folders: Vec::new(), bootable: true };
         let mut tables = vec![(Vec::new(), le32(&head, 20), le32(&head, 24))];
         disc.used = disc.used.max(u64::from(le32(&head, 20)) * SECTOR + u64::from(le32(&head, 24)));
         let mut seen = HashSet::new();
@@ -229,7 +241,7 @@ impl Disc {
             disc.execution = xbe(volume, at)?;
             disc.original = true;
         } else {
-            return Err(bad("there is no game to start on this disc"));
+            disc.bootable = false;
         }
         Ok(disc)
     }
