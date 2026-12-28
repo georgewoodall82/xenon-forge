@@ -60,7 +60,16 @@ fn object_name(path: &Path) -> io::Result<Vec<u8>> {
     if name.len() > usize::from(u16::MAX) {
         return Err(io::const_error!(io::ErrorKind::InvalidFilename, "path is too long"));
     }
+    name.push(0);
     Ok(name)
+}
+
+/// `name`, as [`object_name`] made it, as the counted string the kernel takes.
+/// The NUL stays out of the length but must follow it: a rename reads one byte
+/// past the end, and calls the name invalid if it finds a `\` there.
+fn counted(name: &[u8]) -> AnsiString {
+    // `object_name` limits the length to `u16::MAX`.
+    AnsiString::new(&name[..name.len() - 1]).unwrap()
 }
 
 /// Calls `f` with the object attributes of `path`.
@@ -69,8 +78,7 @@ fn with_object_attributes<T>(
     f: impl FnOnce(&ObjectAttributes) -> io::Result<T>,
 ) -> io::Result<T> {
     let name = object_name(path)?;
-    // `object_name` limits the length to `u16::MAX`.
-    let name = AnsiString::new(&name).unwrap();
+    let name = counted(&name);
     let attributes = ObjectAttributes {
         root_directory: Handle::NULL,
         object_name: &name,
@@ -815,8 +823,7 @@ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
     let info = RenameInformation {
         replace_if_exists: 1,
         root_directory: Handle::NULL,
-        // `object_name` limits the length to `u16::MAX`.
-        file_name: AnsiString::new(&name).unwrap(),
+        file_name: counted(&name),
     };
     file.set(FileInformationClass::Rename, &info)
 }
