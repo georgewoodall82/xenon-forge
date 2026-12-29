@@ -3,10 +3,17 @@
 //! written, with its checksum and size checked. A file too big for the list
 //! (zip64) is read as well. No encryption, and no methods but stored and
 //! deflated, which are all that archives of game files use.
+//!
+//! An archive that is still arriving is unpacked by [`Stream`], which is given
+//! its bytes as they come, and can say where it is in a [`Mark`]: kept on a
+//! drive, that carries the unpacking on later from the middle of a file,
+//! without what came before.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-use flate2::read::DeflateDecoder;
+use miniz_oxide::inflate::TINFLStatus;
+use miniz_oxide::inflate::core::inflate_flags::{TINFL_FLAG_HAS_MORE_INPUT, TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY};
+use miniz_oxide::inflate::core::{BlockBoundaryState, DecompressorOxide, decompress};
 
 const END_SIGNATURE: u32 = 0x0605_4b50;
 const ZIP64_END_SIGNATURE: u32 = 0x0706_4b50;
@@ -18,8 +25,14 @@ const LOCAL_SIGNATURE: u32 = 0x0403_4b50;
 const END_SEARCH: u64 = 22 + 0xffff;
 const STORED: u16 = 0;
 const DEFLATED: u16 = 8;
-/// How much is unpacked at a time.
+/// How much is read at a time.
 const PIECE: usize = 128 << 10;
+/// What is unpacked goes round a buffer of this size, a power of two.
+const RING: usize = 128 << 10;
+/// How far back a deflated file refers to what came before.
+const REACH: usize = 32 << 10;
+/// The fixed part of the header before each file.
+const HEADER: usize = 30;
 
 fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
@@ -47,7 +60,8 @@ pub struct Entry {
     /// Bytes it has once unpacked.
     pub size: u64,
     crc: u32,
-    offset: u64,
+    /// Where its header starts in the archive.
+    pub offset: u64,
 }
 
 impl Entry {
@@ -58,6 +72,12 @@ impl Entry {
 
 /// The files in the archive, in the order it lists them.
 pub fn entries<R: Read + Seek>(file: &mut R) -> io::Result<Vec<Entry>> {
+    Ok(listing(file)?.0)
+}
+
+/// The same, and where in the archive the list of them starts, which is where
+/// the last file has ended. Only the end of the archive is read.
+pub fn listing<R: Read + Seek>(file: &mut R) -> io::Result<(Vec<Entry>, u64)> {
     let length = file.seek(SeekFrom::End(0))?;
     let from = length.saturating_sub(END_SEARCH);
     file.seek(SeekFrom::Start(from))?;
@@ -130,63 +150,239 @@ pub fn entries<R: Read + Seek>(file: &mut R) -> io::Result<Vec<Entry>> {
         found.push(Entry { name, method, packed, size: unpacked, crc, offset });
         at = name_at + name_length + extra_length + comment_length;
     }
-    Ok(found)
+    Ok((found, start))
 }
 
-impl Entry {
-    /// Whether this is what [`follow`] unpacked, giving `came`: the first file
-    /// of the archive, of that size and checksum.
-    pub fn followed_as(&self, came: (u64, u32)) -> bool {
-        (self.offset, self.size, self.crc) == (0, came.0, came.1)
+/// What a [`Stream`] comes to in the bytes it is given.
+pub enum Event<'a> {
+    /// A file begins: this one of those the stream was made for.
+    Start(usize),
+    /// The next of its bytes.
+    Data(&'a [u8]),
+    /// All of it has been given, and is what the archive lists.
+    End,
+    /// Asked for with [`Stream::mark`]: all before it has been given.
+    Mark(Mark),
+}
+
+/// A place in an archive that unpacking can be carried on from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    /// The next byte of the archive that is wanted.
+    pub at: u64,
+    file: u32,
+    inside: Option<Inside>,
+}
+
+/// Where in a file a mark is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Inside {
+    /// Bytes of it still to come from the archive.
+    left: u64,
+    done: u64,
+    crc: u32,
+    /// The bits of the last byte that belong to what follows: how many, and
+    /// they themselves.
+    bits: (u8, u8),
+    /// The last of what was unpacked, which what follows may refer to.
+    window: Vec<u8>,
+}
+
+impl Mark {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.at.to_le_bytes());
+        out.extend_from_slice(&self.file.to_le_bytes());
+        out.push(u8::from(self.inside.is_some()));
+        if let Some(inside) = &self.inside {
+            out.extend_from_slice(&inside.left.to_le_bytes());
+            out.extend_from_slice(&inside.done.to_le_bytes());
+            out.extend_from_slice(&inside.crc.to_le_bytes());
+            out.extend_from_slice(&[inside.bits.0, inside.bits.1]);
+            out.extend_from_slice(&inside.window);
+        }
+        out
+    }
+
+    /// What [`to_bytes`](Self::to_bytes) gave, unless it is not that.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Mark> {
+        let (at, file) = (le64(bytes, 0)?, le32(bytes, 8)?);
+        let inside = match bytes.get(12)? {
+            0 => None,
+            _ => Some(Inside { left: le64(bytes, 13)?, done: le64(bytes, 21)?, crc: le32(bytes, 29)?, bits: (*bytes.get(33)?, *bytes.get(34)?), window: bytes.get(35..)?.to_vec() }),
+        };
+        let sound = inside.as_ref().is_none_or(|inside| inside.bits.0 < 8 && inside.window.len() <= REACH);
+        sound.then_some(Mark { at, file, inside })
     }
 }
 
-/// Copies all of `source` into `out`, and says how much there was and its
-/// checksum. More than `most` bytes is an error.
-fn pour<R: Read, W: Write>(source: &mut R, out: &mut W, most: u64, progress: &mut dyn FnMut(u64) -> bool) -> io::Result<(u64, u32)> {
-    let mut check = crc32fast::Hasher::new();
-    let mut piece = vec![0; PIECE];
-    let mut done = 0u64;
-    loop {
-        let read = source.read(&mut piece)?;
-        if read == 0 {
-            break;
-        }
-        check.update(&piece[..read]);
-        out.write_all(&piece[..read])?;
-        done += read as u64;
-        if !progress(done) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
-        }
-        if done > most {
-            return Err(bad("it came out larger than it should"));
-        }
-    }
-    Ok((done, check.finalize()))
+/// Where a stream is.
+enum Stage {
+    /// Before a file: as much of its header as has come.
+    Header(Vec<u8>),
+    /// In what follows the header, the name and more, with this much to go.
+    Name(u64),
+    Body(Body),
 }
 
-/// Unpacks the first file of an archive that is still arriving: `source` gives
-/// the archive from its first byte, and need not seek. Only a deflated file can
-/// be had this way, since it says for itself where it ends.
-///
-/// Nothing is checked here, what the file should come to being listed at the
-/// end of the archive: compare the size and checksum given with those of
-/// [`entries`] once it is all there, and that the entry is at offset 0.
-pub fn follow<R: Read, W: Write>(source: &mut R, out: &mut W, progress: &mut dyn FnMut(u64) -> bool) -> io::Result<(u64, u32)> {
-    let mut head = [0; 30];
-    source.read_exact(&mut head)?;
-    if le32(&head, 0) != Some(LOCAL_SIGNATURE) {
-        return Err(bad("the file's header is missing"));
+struct Body {
+    /// Bytes still to come from the archive.
+    left: u64,
+    done: u64,
+    check: crc32fast::Hasher,
+    /// None for a file that was only stored.
+    inflate: Option<Box<DecompressorOxide>>,
+}
+
+/// Unpacks files of an archive from its bytes as they arrive.
+pub struct Stream {
+    entries: Vec<Entry>,
+    file: usize,
+    /// The place in the archive of the next byte.
+    at: u64,
+    stage: Stage,
+    ring: Vec<u8>,
+    /// Where in the ring the next byte unpacked goes.
+    turn: usize,
+    marking: bool,
+}
+
+impl Stream {
+    /// For `entries`, in the order they lie in the archive, whose bytes are to
+    /// be given from the first one's offset on.
+    pub fn new(entries: Vec<Entry>) -> Stream {
+        let at = entries.first().map_or(0, |entry| entry.offset);
+        Stream { entries, file: 0, at, stage: Stage::Header(Vec::new()), ring: vec![0; RING], turn: 0, marking: false }
     }
-    if le16(&head, 6).unwrap_or(0) & 1 != 0 {
-        return Err(bad("an encrypted zip"));
+
+    /// Carries on from `mark`, made for the same entries: the archive's bytes
+    /// are to be given from where it says.
+    pub fn resume(entries: Vec<Entry>, mark: &Mark) -> io::Result<Stream> {
+        let mut stream = Stream::new(entries);
+        (stream.file, stream.at) = (mark.file as usize, mark.at);
+        if let Some(inside) = &mark.inside {
+            let entry = stream.entries.get(stream.file).ok_or_else(|| bad("a mark for another archive"))?;
+            let inflate = match entry.method {
+                STORED => None,
+                DEFLATED => Some(Box::new(DecompressorOxide::from_block_boundary_state(&BlockBoundaryState { num_bits: inside.bits.0, bit_buf: inside.bits.1, ..BlockBoundaryState::default() }))),
+                _ => return Err(bad("a way of packing that is not supported")),
+            };
+            stream.ring[..inside.window.len()].copy_from_slice(&inside.window);
+            stream.turn = inside.window.len();
+            stream.stage = Stage::Body(Body { left: inside.left, done: inside.done, check: crc32fast::Hasher::new_with_initial_len(inside.crc, inside.done), inflate });
+        }
+        Ok(stream)
     }
-    if le16(&head, 8) != Some(DEFLATED) {
-        return Err(bad("a way of packing that cannot be followed"));
+
+    /// Asks for an [`Event::Mark`] at the next place there can be one: between
+    /// the blocks a file is deflated in, or between files.
+    pub fn mark(&mut self) {
+        self.marking = true;
     }
-    let skip = u64::from(le16(&head, 26).unwrap_or(0)) + u64::from(le16(&head, 28).unwrap_or(0));
-    io::copy(&mut source.by_ref().take(skip), &mut io::sink())?;
-    pour(&mut DeflateDecoder::new(io::BufReader::with_capacity(PIECE, source)), out, u64::MAX, progress)
+
+    /// Whether every file has been had.
+    pub fn finished(&self) -> bool {
+        self.file >= self.entries.len()
+    }
+
+    /// Takes the next bytes of the archive. Those after the last file are of
+    /// no interest.
+    pub fn feed(&mut self, mut bytes: &[u8], on: &mut dyn FnMut(Event) -> io::Result<()>) -> io::Result<()> {
+        while let Some(entry) = self.entries.get(self.file) {
+            match &mut self.stage {
+                Stage::Header(held) => {
+                    // What may lie between one file and the next.
+                    let gap = if held.is_empty() { entry.offset.checked_sub(self.at).ok_or_else(|| bad("the files overlap"))? } else { 0 };
+                    let skip = gap.min(bytes.len() as u64) as usize;
+                    let take = (HEADER - held.len()).min(bytes.len() - skip);
+                    held.extend_from_slice(&bytes[skip..skip + take]);
+                    bytes = &bytes[skip + take..];
+                    self.at += (skip + take) as u64;
+                    if held.len() < HEADER {
+                        return Ok(());
+                    }
+                    if le32(held, 0) != Some(LOCAL_SIGNATURE) {
+                        return Err(bad("the file's header is missing"));
+                    }
+                    let length = |at| u64::from(le16(held, at).unwrap_or(0));
+                    self.stage = Stage::Name(length(26) + length(28));
+                }
+                Stage::Name(left) => {
+                    let skip = (*left).min(bytes.len() as u64);
+                    bytes = &bytes[skip as usize..];
+                    self.at += skip;
+                    *left -= skip;
+                    if *left > 0 {
+                        return Ok(());
+                    }
+                    let inflate = match entry.method {
+                        STORED => None,
+                        DEFLATED => Some(Box::new(DecompressorOxide::new())),
+                        _ => return Err(bad("a way of packing that is not supported")),
+                    };
+                    self.stage = Stage::Body(Body { left: entry.packed, done: 0, check: crc32fast::Hasher::new(), inflate });
+                    self.turn = 0;
+                    on(Event::Start(self.file))?;
+                }
+                Stage::Body(body) => {
+                    let input = &bytes[..body.left.min(bytes.len() as u64) as usize];
+                    if input.is_empty() && body.left > 0 {
+                        return Ok(());
+                    }
+                    let (used, came, ended, mark) = match &mut body.inflate {
+                        None => (input.len(), input, body.left == input.len() as u64, self.marking.then_some((0, 0))),
+                        Some(inflate) => {
+                            let more = if body.left > input.len() as u64 { TINFL_FLAG_HAS_MORE_INPUT } else { 0 };
+                            let stop = if self.marking { TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY } else { 0 };
+                            let (status, used, wrote) = decompress(inflate, input, &mut self.ring, self.turn, more | stop);
+                            let came = &self.ring[self.turn..self.turn + wrote];
+                            self.turn = (self.turn + wrote) & (RING - 1);
+                            match status {
+                                TINFLStatus::Done => (used, came, true, None),
+                                TINFLStatus::HasMoreOutput | TINFLStatus::NeedsMoreInput => (used, came, false, None),
+                                TINFLStatus::BlockBoundary => (used, came, false, inflate.block_boundary_state().map(|state| (state.num_bits, state.bit_buf))),
+                                TINFLStatus::FailedCannotMakeProgress => return Err(bad("it came out short")),
+                                _ => return Err(bad("the file is damaged")),
+                            }
+                        }
+                    };
+                    body.check.update(came);
+                    body.done += came.len() as u64;
+                    if body.done > entry.size {
+                        return Err(bad("it came out larger than it should"));
+                    }
+                    if !came.is_empty() {
+                        on(Event::Data(came))?;
+                    }
+                    bytes = &bytes[used..];
+                    self.at += used as u64;
+                    body.left -= used as u64;
+                    if ended {
+                        if body.done != entry.size {
+                            return Err(bad("it came out short"));
+                        }
+                        if body.check.clone().finalize() != entry.crc {
+                            return Err(bad("it came out wrong: the checksum differs"));
+                        }
+                        self.stage = Stage::Header(Vec::new());
+                        self.file += 1;
+                        on(Event::End)?;
+                        if std::mem::take(&mut self.marking) {
+                            on(Event::Mark(Mark { at: self.at, file: self.file as u32, inside: None }))?;
+                        }
+                    } else if let Some(bits) = mark {
+                        self.marking = false;
+                        // Only what is deflated refers back.
+                        let reach = if body.inflate.is_some() { body.done.min(REACH as u64) as usize } else { 0 };
+                        let from = (self.turn + RING - reach) & (RING - 1);
+                        let window = (0..reach).map(|back| self.ring[(from + back) & (RING - 1)]).collect();
+                        on(Event::Mark(Mark { at: self.at, file: self.file as u32, inside: Some(Inside { left: body.left, done: body.done, crc: body.check.clone().finalize(), bits, window }) }))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Unpacks `entry` into `out`, telling `progress` how many bytes it has put
@@ -195,25 +391,24 @@ pub fn follow<R: Read, W: Write>(source: &mut R, out: &mut W, progress: &mut dyn
 /// on; if not, this stops with an [`io::ErrorKind::Interrupted`] error.
 pub fn extract<R: Read + Seek, W: Write>(file: &mut R, entry: &Entry, out: &mut W, progress: &mut dyn FnMut(u64) -> bool) -> io::Result<()> {
     file.seek(SeekFrom::Start(entry.offset))?;
-    let mut head = [0; 30];
-    file.read_exact(&mut head)?;
-    if le32(&head, 0) != Some(LOCAL_SIGNATURE) {
-        return Err(bad("the file's header is missing"));
-    }
-    let skip = u64::from(le16(&head, 26).unwrap_or(0)) + u64::from(le16(&head, 28).unwrap_or(0));
-    file.seek(SeekFrom::Current(skip as i64))?;
-    let packed = file.take(entry.packed);
-    let mut source: Box<dyn Read + '_> = match entry.method {
-        STORED => Box::new(packed),
-        DEFLATED => Box::new(DeflateDecoder::new(io::BufReader::with_capacity(PIECE, packed))),
-        _ => return Err(bad("a way of packing that is not supported")),
-    };
-    let (done, crc) = pour(&mut source, out, entry.size, progress)?;
-    if done != entry.size {
-        return Err(bad("it came out short"));
-    }
-    if crc != entry.crc {
-        return Err(bad("it came out wrong: the checksum differs"));
+    let mut stream = Stream::new(vec![entry.clone()]);
+    let mut piece = vec![0; PIECE];
+    let mut done = 0;
+    while !stream.finished() {
+        let read = file.read(&mut piece)?;
+        if read == 0 {
+            return Err(bad("the archive is cut short"));
+        }
+        stream.feed(&piece[..read], &mut |event| {
+            if let Event::Data(bytes) = event {
+                out.write_all(bytes)?;
+                done += bytes.len() as u64;
+                if !progress(done) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+                }
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -221,8 +416,6 @@ pub fn extract<R: Read + Seek, W: Write>(file: &mut R, entry: &Entry, out: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::Compression;
-    use flate2::write::DeflateEncoder;
     use std::io::Cursor;
 
     fn put16(out: &mut Vec<u8>, value: u16) {
@@ -239,9 +432,7 @@ mod tests {
         let mut list = Vec::new();
         for (name, data, deflate) in files {
             let packed = if *deflate {
-                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-                encoder.write_all(data).unwrap();
-                encoder.finish().unwrap()
+                miniz_oxide::deflate::compress_to_vec(data, 6)
             } else {
                 data.to_vec()
             };
@@ -317,19 +508,76 @@ mod tests {
         assert!(entries(&mut Cursor::new(b"not a zip at all, not even close".to_vec())).is_err());
     }
 
-    #[test]
-    fn follows_the_first_file_of_an_archive_still_coming() {
-        let big: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8 ^ (i >> 9) as u8).collect();
-        let zip = archive(&[("disc.iso", &big, true)]);
-        // Given a little at a time, and no more than that can be had.
-        let mut source = io::BufReader::with_capacity(7, &zip[..]);
+    /// Text that packs somewhat, in many blocks.
+    fn varied(length: u32) -> Vec<u8> {
+        (0..length).map(|i| if i % 700 < 300 { (i.wrapping_mul(2654435761) >> 19) as u8 & 31 } else { (i % 251) as u8 ^ (i >> 9) as u8 }).collect()
+    }
+
+    /// What a stream gives for `zip`, fed `step` bytes at a time from `at`,
+    /// asked for a mark at every step.
+    fn stream(stream: &mut Stream, zip: &[u8], step: usize, marks: &mut Vec<(Mark, usize)>) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
-        let came = follow(&mut source, &mut out, &mut |_| true).unwrap();
-        assert!(out == big);
-        let listed = entries(&mut Cursor::new(zip)).unwrap().remove(0);
-        assert!(listed.followed_as(came));
-        let stored = archive(&[("c.bin", b"plain", false)]);
-        assert!(follow(&mut &stored[..], &mut io::sink(), &mut |_| true).is_err());
+        let at = stream.at as usize;
+        for bytes in zip[at..].chunks(step) {
+            stream.mark();
+            stream.feed(bytes, &mut |event| {
+                match event {
+                    Event::Data(bytes) => out.extend_from_slice(bytes),
+                    Event::Mark(mark) => marks.push((mark, out.len())),
+                    Event::Start(_) | Event::End => {}
+                }
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn unpacks_as_it_arrives_and_carries_on_from_any_mark() {
+        let (first, second) = (varied(900_000), varied(300_000));
+        let zip = archive(&[("a.bin", &first, true), ("empty", b"", true), ("b.bin", &second, false), ("none", b"", false), ("c.txt", b"hello hello hello", true)]);
+        let all = [&first[..], &second, b"hello hello hello"].concat();
+        let list = entries(&mut Cursor::new(zip.clone())).unwrap();
+        for step in [1, 977, 50_000, zip.len()] {
+            let mut marks = Vec::new();
+            let mut whole = Stream::new(list.clone());
+            assert!(stream(&mut whole, &zip, step, &mut marks).unwrap() == all, "steps of {step}");
+            assert!(whole.finished());
+            assert!(!marks.is_empty());
+            // Those in the middle of files, and those between them.
+            for (mark, had) in marks.iter().step_by(marks.len() / 40 + 1).chain(marks.last()) {
+                let kept = Mark::from_bytes(&mark.to_bytes()).unwrap();
+                assert_eq!(&kept, mark);
+                let mut rest = Stream::resume(list.clone(), &kept).unwrap();
+                assert!(stream(&mut rest, &zip, 50_000, &mut Vec::new()).unwrap() == all[*had..], "from {had}");
+                assert!(rest.finished());
+            }
+        }
+    }
+
+    #[test]
+    fn unpacks_one_file_from_among_others() {
+        let (first, second) = (varied(100_000), varied(200_000));
+        let zip = archive(&[("a.bin", &first, true), ("b.bin", &second, true), ("c.bin", &first, true)]);
+        let one = entries(&mut Cursor::new(zip.clone())).unwrap().remove(1);
+        let mut only = Stream::new(vec![one]);
+        assert!(stream(&mut only, &zip, 10_000, &mut Vec::new()).unwrap() == second);
+    }
+
+    #[test]
+    fn a_stream_notices_damage() {
+        let data = varied(1_500_000);
+        let mut zip = archive(&[("a.bin", &data, true)]);
+        let list = entries(&mut Cursor::new(zip.clone())).unwrap();
+        let mut marks = Vec::new();
+        stream(&mut Stream::new(list.clone()), &zip, 10_000, &mut marks).unwrap();
+        // Also in what comes after a mark: the checksum is carried on.
+        assert!(marks[0].0.inside.is_some());
+        let last = zip.len() - 200;
+        zip[last] ^= 0x55;
+        assert!(stream(&mut Stream::new(list.clone()), &zip, 10_000, &mut Vec::new()).is_err());
+        assert!(stream(&mut Stream::resume(list, &marks[0].0).unwrap(), &zip, 10_000, &mut Vec::new()).is_err());
+        assert!(Mark::from_bytes(&marks[0].0.to_bytes()[..20]).is_none());
     }
 
     #[test]

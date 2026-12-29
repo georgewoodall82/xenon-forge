@@ -15,7 +15,7 @@ path = "src/lib.rs"
 
 [dependencies]
 crc32fast = { version = "1", default-features = false, features = ["std"] }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc", "block-boundary"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(xbox360_docs)', 'cfg(target_os, values("xbox360"))'] }

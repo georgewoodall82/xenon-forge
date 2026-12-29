@@ -21,8 +21,7 @@ const SUBPART: usize = (BLOCKS_PER_SUBPART * BLOCK) as usize;
 /// A part that is full: its data and its lists of hashes.
 const PART_BYTES: u64 = (BLOCKS_PER_PART + SUBPARTS_PER_PART + 1) * BLOCK;
 const EMPTY_HEADER: &[u8] = include_bytes!("empty_live.bin");
-/// How much of a part gathers before it is written. Few large writes keep a
-/// drive that is also being read from moving back and forth.
+/// How much of a part gathers before it is written.
 const GATHERED: usize = 4 << 20;
 /// The most an icon in a header may weigh.
 pub const MAX_ICON: usize = 0x4000;
@@ -90,6 +89,76 @@ impl PackageWriter {
     /// where the time goes. It only grows, until whoever reads it takes it.
     pub fn hashing(&self) -> Arc<AtomicU32> {
         self.hashed.clone()
+    }
+
+    /// Bytes taken so far.
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    /// For a partition that ends early, since only its first `needed` bytes
+    /// matter: lets go of a last block that is not all there, if it is past
+    /// them.
+    pub fn trim(&mut self, needed: u64) {
+        let over = self.held.len() % BLOCK as usize;
+        if self.length - over as u64 >= needed {
+            self.held.truncate(self.held.len() - over);
+            self.length -= over as u64;
+        }
+    }
+
+    /// Sees that all it has taken is on the drive or in what this gives, from
+    /// which [`resume`](Self::resume) carries on.
+    pub fn save(&mut self) -> io::Result<Vec<u8>> {
+        let mut state = Vec::with_capacity(self.held.len() + BLOCK as usize + 64);
+        for number in [self.parts, self.subparts, self.length] {
+            state.extend_from_slice(&number.to_le_bytes());
+        }
+        state.push(u8::from(self.part.is_some()));
+        if let Some((file, master)) = &mut self.part {
+            file.flush()?;
+            file.get_ref().sync_all()?;
+            state.extend_from_slice(&master.bytes);
+        }
+        state.extend_from_slice(&self.held);
+        Ok(state)
+    }
+
+    /// Carries on with the parts in `folder` from `state`, which
+    /// [`save`](Self::save) gave. What was written after that is written over.
+    pub fn resume(folder: &Path, state: &[u8]) -> io::Result<PackageWriter> {
+        let short = || bad("what was kept of the package is damaged");
+        let number = |index: usize| state.get(index * 8..index * 8 + 8).and_then(|bytes| bytes.try_into().ok()).map(u64::from_le_bytes).ok_or_else(short);
+        let (parts, subparts, length) = (number(0)?, number(1)?, number(2)?);
+        let mut held = &state[25.min(state.len())..];
+        let mut part = None;
+        if *state.get(24).ok_or_else(short)? != 0 {
+            let mut master = Hashes::new();
+            master.bytes.copy_from_slice(held.get(..BLOCK as usize).ok_or_else(short)?);
+            master.length = subparts as usize * 20;
+            held = &held[BLOCK as usize..];
+            let mut file = OpenOptions::new().write(true).open(part_path(folder, parts))?;
+            let written = (1 + subparts * (BLOCKS_PER_SUBPART + 1)) * BLOCK;
+            if subparts >= SUBPARTS_PER_PART || file.metadata()?.len() < written {
+                return Err(short());
+            }
+            file.set_len(written)?;
+            file.seek(SeekFrom::Start(written))?;
+            part = Some((BufWriter::with_capacity(GATHERED, file), master));
+        }
+        let in_parts = (parts * SUBPARTS_PER_PART + if part.is_some() { subparts } else { 0 }) * SUBPART as u64;
+        if held.len() >= SUBPART || in_parts + held.len() as u64 != length || (0..parts).any(|part| fs::metadata(part_path(folder, part)).map_or(0, |found| found.len()) != PART_BYTES) {
+            return Err(short());
+        }
+        let mut all = Vec::with_capacity(SUBPART);
+        all.extend_from_slice(held);
+        Ok(PackageWriter { folder: folder.to_path_buf(), held: all, part, subparts, parts, length, hashed: Arc::default() })
+    }
+
+    /// Reads what [`save`](Self::save) has just seen onto the drive: all but
+    /// the last little of what was taken.
+    pub fn so_far(&self) -> Package {
+        Package { folder: self.folder.clone(), parts: self.parts + u64::from(self.part.is_some()), length: self.length - self.held.len() as u64, at: 0, open: None }
     }
 
     fn subpart(&mut self) -> io::Result<()> {
@@ -339,5 +408,59 @@ mod tests {
         }
         assert_eq!(at, part.len());
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_partition_ended_early_is_trimmed_to_whole_blocks() {
+        let folder = std::env::temp_dir().join(format!("xbox360-god-trim-{}", std::process::id()));
+        let partition = test_image::partition(1_000_000);
+        let used = Disc::read(&mut io::Cursor::new(&partition), partition.len() as u64).unwrap().used;
+        let mut writer = PackageWriter::new(&folder).unwrap();
+        writer.write_all(&partition[..used.next_multiple_of(BLOCK) as usize + 5000]).unwrap();
+        writer.trim(used);
+        assert_eq!(writer.length(), used.next_multiple_of(BLOCK) + BLOCK);
+        // One that is needed stays.
+        writer.trim(used + 2 * BLOCK);
+        let mut package = writer.finish().unwrap();
+        let length = package.length();
+        let disc = Disc::read(&mut package, length).unwrap();
+        assert_eq!(disc.used, used);
+        package.seal(&disc.execution, false, disc.used, "A Game", None).unwrap();
+        assert!(fs::metadata(part_path(&folder, 0)).unwrap().len().is_multiple_of(BLOCK));
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn carries_on_from_where_it_was_saved() {
+        let folders = ["whole", "again"].map(|name| std::env::temp_dir().join(format!("xbox360-god-{name}-{}", std::process::id())));
+        // More than one part, so that saving falls in the second as well.
+        let partition = test_image::partition(PART_BYTES as usize + 5_000_000);
+        let mut whole = PackageWriter::new(&folders[0]).unwrap();
+        whole.write_all(&partition).unwrap();
+        whole.finish().unwrap();
+
+        let mut writer = PackageWriter::new(&folders[1]).unwrap();
+        let mut at = 0;
+        for stop in [100, SUBPART, SUBPART * 7 + 12345, partition.len() - 2_000_000, partition.len()] {
+            writer.write_all(&partition[at..stop]).unwrap();
+            let state = writer.save().unwrap();
+            let mut read = Vec::new();
+            writer.so_far().read_to_end(&mut read).unwrap();
+            assert!(read == partition[..stop / SUBPART * SUBPART]);
+            // Written on past what was saved, and then lost.
+            writer.write_all(&vec![0xee; 3_000_000]).unwrap();
+            drop(writer);
+            assert!(PackageWriter::resume(&folders[1], &state[..state.len() - 1]).is_err());
+            // One more part may have been begun.
+            writer = PackageWriter::resume(&folders[1], &state).unwrap();
+            at = stop;
+        }
+        let package = writer.finish().unwrap();
+        for name in package.part_names() {
+            assert!(fs::read(folders[0].join(&name)).unwrap() == fs::read(folders[1].join(&name)).unwrap(), "{name}");
+        }
+        for folder in folders {
+            fs::remove_dir_all(folder).unwrap();
+        }
     }
 }

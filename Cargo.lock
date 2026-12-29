@@ -2431,7 +2431,7 @@ name = "xbox360-zip"
 version = "0.2.0"
 dependencies = [
  "crc32fast",
- "flate2",
+ "miniz_oxide 0.9.1",
 ]
 
 [[package]]

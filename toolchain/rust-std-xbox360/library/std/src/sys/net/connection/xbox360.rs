@@ -15,6 +15,8 @@ use crate::fmt;
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
 use crate::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use crate::sync::LazyLock;
+use crate::sync::atomic::AtomicI32;
+use crate::sync::atomic::Ordering::Relaxed;
 use crate::sys::unsupported;
 use crate::time::Duration;
 
@@ -39,19 +41,35 @@ fn cvt(r: i32) -> io::Result<usize> {
     if r == SOCKET_ERROR { Err(last_error()) } else { Ok(r as usize) }
 }
 
+/// The receive buffer of the last TCP socket made, in bytes: as the stack gave
+/// it, and after a larger one was asked for.
+static RECEIVE_BUFFERS: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+
+/// See [`crate::os::xbox360::tcp_receive_buffers`].
+pub fn tcp_receive_buffers() -> (i32, i32) {
+    (RECEIVE_BUFFERS[0].load(Relaxed), RECEIVE_BUFFERS[1].load(Relaxed))
+}
+
 /// Brings up XNet, bypassing its security, and winsock. Returns the error
 /// code of the first call that fails, or 0.
 fn start_network() -> i32 {
     // XNetStartupParams: cfgSizeOfStruct = 0x0D,
     // cfgFlags = XNET_STARTUP_BYPASS_SECURITY (0x01), and
-    // cfgSockMaxStreamSockets = 64, so that a program can hold many
-    // connections at once. Zero leaves the rest at their defaults.
+    // cfgSockMaxStreamSockets = 128, so that a program can hold many
+    // connections at once: closed ones count until they are done. Sockets take
+    // memory only as they are made. Zero leaves the rest at their defaults.
     let mut params = [0u8; 16];
     params[0] = 0x0D;
     params[1] = 0x01;
-    params[3] = 64;
+    params[3] = 128;
     // SAFETY: `params` is a live local of the size the call reads.
-    let code = unsafe { xam::NetDll_XNetStartup(CALLER, params.as_ptr()) };
+    let mut code = unsafe { xam::NetDll_XNetStartup(CALLER, params.as_ptr()) };
+    if code != 0 {
+        // Perhaps it was too much to ask for.
+        params[3] = 64;
+        // SAFETY: as above.
+        code = unsafe { xam::NetDll_XNetStartup(CALLER, params.as_ptr()) };
+    }
     if code != 0 {
         return code;
     }
@@ -171,15 +189,24 @@ impl Socket {
 
     // A connection takes in at most one receive buffer each round trip, and the
     // console's default of 16 KB holds a server across the Internet to about
-    // 100 KB/s. It has to be set before connecting. Where the stack refuses a
-    // size, a smaller one is tried, then the default is left.
+    // 100 KB/s. It has to be set before connecting. The stack can report success
+    // and give less than was asked, so what it gave is read back: 63 KB on a
+    // retail console, and no more with a larger default for all sockets.
     fn widen_receive_window(&self) {
+        let given = || self.option::<i32>(SocketLevel::Socket, SocketOption::SO_RCVBUF).unwrap_or(0);
+        let before = given();
+        let mut now = before;
         for bytes in [256 << 10, 192 << 10, 128 << 10, 96 << 10, 64 << 10] {
             let bytes: i32 = bytes;
-            if self.set_option(SocketLevel::Socket, SocketOption::SO_RCVBUF, bytes).is_ok() {
+            if now >= bytes - (1 << 10) {
                 break;
             }
+            if self.set_option(SocketLevel::Socket, SocketOption::SO_RCVBUF, bytes).is_ok() {
+                now = given();
+            }
         }
+        RECEIVE_BUFFERS[0].store(before, Relaxed);
+        RECEIVE_BUFFERS[1].store(now, Relaxed);
     }
 
     fn set_option<T>(&self, level: SocketLevel, option: SocketOption, value: T) -> io::Result<()> {

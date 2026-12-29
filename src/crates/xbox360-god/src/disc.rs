@@ -33,6 +33,18 @@ impl<W: Write> Locator<W> {
         Locator { out, held: Vec::new(), at: 0, next: 0, found: false }
     }
 
+    /// Carries on in the middle of a partition already found, whose writer
+    /// `out` is.
+    pub fn resume(out: W) -> Locator<W> {
+        Locator { out, held: Vec::new(), at: 0, next: 0, found: true }
+    }
+
+    /// The writer, once the partition has been found and all of it that has
+    /// come has gone there.
+    pub fn found(&mut self) -> Option<&mut W> {
+        self.found.then_some(&mut self.out)
+    }
+
     /// The writer, once the whole image has been given; an error if it held
     /// no game partition.
     pub fn finish(mut self) -> io::Result<W> {

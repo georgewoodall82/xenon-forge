@@ -4,6 +4,13 @@
 #![doc(cfg(target_os = "xbox360"))]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+/// The receive buffer of the last TCP socket made, in bytes: what the network
+/// stack gave it at first, and what it had once a larger one was asked for. It
+/// bounds what a connection takes in each round trip. Zeros before there is one.
+pub fn tcp_receive_buffers() -> (i32, i32) {
+    crate::sys::net::tcp_receive_buffers()
+}
+
 /// Returns the thread-local storage slots that the standard library of this
 /// system module took from the system process.
 ///

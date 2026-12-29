@@ -7,6 +7,6 @@ rust_library(
     visibility = ["PUBLIC"],
     deps = [
         "//third-party/rust:crc32fast",
-        "//third-party/rust:flate2",
+        "//third-party/rust:miniz_oxide",
     ],
 )
