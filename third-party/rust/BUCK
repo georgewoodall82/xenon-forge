@@ -8187,6 +8187,12 @@ cargo.rust_library(
     ],
 )
 
+alias(
+    name = "sha2",
+    actual = ":sha2-0.11",
+    visibility = ["PUBLIC"],
+)
+
 http_archive(
     name = "sha2-0.11.3.crate",
     sha256 = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c",
