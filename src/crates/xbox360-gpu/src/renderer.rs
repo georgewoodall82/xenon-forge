@@ -84,6 +84,7 @@ mod register {
     /// Added to every vertex index of a draw.
     pub const INDEX_OFFSET: u16 = 0x2102;
     pub const AA_CONFIG: u16 = 0x2301;
+    pub const VERTEX_CONTROL: u16 = 0x2302;
     pub const COPY_2007: u16 = 0x2007;
     pub const AA_MASK: u16 = 0x2312;
     pub const MISC_05C8: u16 = 0x05c8;
@@ -217,6 +218,15 @@ mod value {
     pub const SETUP_CONTROL: u32 = 0x0001_0000;
     /// Vertex positions are in pixels: no viewport transform.
     pub const VIEWPORT_TRANSFORM_PIXELS: u32 = 0x300;
+    /// PA_SU_VTX_CNTL: the pixel's center (bit 0, at .5 where set), rounding
+    /// to even (bits 1-2) and sixteenths of a pixel (bits 3-5), as the SDK's
+    /// `d3d9gpu.h` lays it out. With centers on whole numbers, as Direct3D 9
+    /// has them, samples above the first row and left of the first column are
+    /// outside a rectangle from the edge, so with more than one sample that
+    /// row and column show what the EDRAM held before.
+    pub const PIXEL_CENTERS_AT_HALF: u32 = 1 | 2 << 1;
+    /// The same as Direct3D leaves it, for whatever draws after a frame.
+    pub const PIXEL_CENTERS_AT_WHOLE: u32 = 2 << 1;
     /// SQ_CONTEXT_MISC while drawing: every value the pixel program reads is
     /// taken at the middle of the samples covered. At the pixel's centre,
     /// which with several samples may lie outside the triangle, it would be
@@ -1205,6 +1215,7 @@ impl Renderer {
         if samples.multisampled() {
             single_sample(pass.commands, frame.width);
         }
+        pass.commands.registers(register::VERTEX_CONTROL, &[value::PIXEL_CENTERS_AT_WHOLE]);
 
         self.loaded = Some(LoadedPrograms { epoch, pixel: programs.loaded });
         Ok(())
@@ -1528,6 +1539,7 @@ fn surface_state(commands: &mut Commands, surface: Surface) {
     commands.registers(register::MISC_0F01, &[value::MISC_0F01]);
     commands.registers(register::SURFACE, &[surface_info(surface.width, surface.samples), 0, surface.depth_info()]);
     commands.registers(register::AA_CONFIG, &[surface.samples.aa_config()]);
+    commands.registers(register::VERTEX_CONTROL, &[value::PIXEL_CENTERS_AT_HALF]);
     // Every sample is drawn to, whatever was left there.
     commands.registers(register::AA_MASK, &[value::AA_MASK]);
     commands.registers(register::MISC_2100, &[value::MISC_2100_DRAW, 0, 0]);
