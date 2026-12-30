@@ -1,0 +1,12 @@
+rust_library(
+    name = "xbox360-unxex",
+    srcs = glob(["src/**/*.rs"]),
+    crate = "xbox360_unxex",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["PUBLIC"],
+    deps = [
+        "//third-party/rust:aes",
+        "//third-party/rust:xenon_lzx",
+    ],
+)

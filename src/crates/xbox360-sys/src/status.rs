@@ -94,6 +94,7 @@ pub struct Win32Error(core::num::NonZeroU32);
 impl Win32Error {
     pub const INVALID_FUNCTION: Self = Self::known(1);
     pub const FILE_NOT_FOUND: Self = Self::known(2);
+    pub const ACCESS_DENIED: Self = Self::known(5);
     pub const NOT_ENOUGH_MEMORY: Self = Self::known(8);
     pub const BAD_FORMAT: Self = Self::known(11);
     pub const INVALID_DATA: Self = Self::known(13);

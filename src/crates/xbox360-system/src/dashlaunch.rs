@@ -4,6 +4,8 @@ use core::ffi::CStr;
 use core::ffi::c_char;
 use core::num::NonZeroU32;
 
+use xbox360_status::NtStatus;
+
 use crate::console::kernel_version;
 use crate::module::Ordinal;
 use crate::module::module_handle;
@@ -60,6 +62,34 @@ impl LaunchData {
         // SAFETY: fields of launch data stay mapped and have their natural alignment.
         unsafe { core::ptr::with_exposed_provenance::<u16>(address as usize).read_volatile() }
     }
+}
+
+/// `launch.xex` export 2, `NTSTATUS dlaunchStartSysModule(char *path)`.
+const START_SYSTEM_MODULE: Ordinal = match Ordinal::new(2) {
+    Some(ordinal) => ordinal,
+    None => panic!("ordinal 0"),
+};
+/// Room for a path handed to DashLaunch, its NUL included.
+const PATH_ROOM: usize = 260;
+
+/// Loads the DLL at `path` as a system module, which stays loaded when the
+/// title ends: the kernel refuses a title that asks this itself. `path` is a
+/// device path such as `\Device\Harddisk0\Partition1\plugin.xex`, as drive
+/// letters are each title's own. Gives the loader's status, or `None` when
+/// DashLaunch is not running or `path` is too long.
+pub fn start_system_module(path: &CStr) -> Option<NtStatus> {
+    LaunchData::current()?;
+    // SAFETY: DashLaunch keeps launch.xex loaded while a plugin runs.
+    let module = unsafe { module_handle(c"launch.xex") }.ok()?;
+    let address = resolve_export(module, START_SYSTEM_MODULE).ok()?;
+    // SAFETY: this ordinal of a DashLaunch 3 launch.xex, checked for above, is
+    // a function of this signature.
+    let start = unsafe { core::mem::transmute::<*const (), unsafe extern "C" fn(*mut c_char) -> u32>(address.as_ptr()) };
+    // The export takes its path as writable, so it is given a copy.
+    let mut copy = [0u8; PATH_ROOM];
+    copy.get_mut(..path.to_bytes_with_nul().len())?.copy_from_slice(path.to_bytes_with_nul());
+    // SAFETY: the copy is NUL-terminated and live for the call.
+    Some(NtStatus(unsafe { start(copy.as_mut_ptr().cast()) }))
 }
 
 /// `launch.xex` export 9, `BOOL dlaunchGetOptValByName(char *name, DWORD *value)`.

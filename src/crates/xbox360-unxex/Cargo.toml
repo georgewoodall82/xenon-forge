@@ -1,0 +1,22 @@
+[package]
+name = "xbox360-unxex"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Unpacks the image inside a homebrew XEX2 file, in pure Rust, on the console as on the PC"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/landaire/xenon-forge"
+keywords = ["xbox360", "xenon", "xex"]
+categories = ["parser-implementations"]
+exclude = ["BUCK"]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+aes = "0.9"
+# The LZX decoder of the XEX reader the toolchain links with: as pinned there.
+xenon_lzx = { version = "0.6", git = "https://github.com/landaire/acceleration", rev = "4111c2f7b42421665e821b2ae06074187414733e" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(xbox360_docs)', 'cfg(target_os, values("xbox360"))'] }

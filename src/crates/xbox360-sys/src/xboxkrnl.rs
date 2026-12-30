@@ -1312,6 +1312,12 @@ import!(
 );
 
 import!(
+    /// Unloads a XEX image and ends the calling thread, so that a module can
+    /// unload the image it is running from.
+    pub XexUnloadImageAndExitThread(handle: u32, exit_status: u32) -> !
+);
+
+import!(
     /// Returns the address of a PE data directory of an image. Its size is stored at `size`.
     pub RtlImageDirectoryEntryToData(
         base: u32,

@@ -148,11 +148,12 @@ impl core::hash::Hash for ThreadObject<'_> {
 pub struct Builder {
     stack_size: Option<NonZeroU32>,
     processor: Option<HardwareThread>,
+    system: bool,
 }
 
 impl Builder {
     pub const fn new() -> Self {
-        Self { stack_size: None, processor: None }
+        Self { stack_size: None, processor: None, system: false }
     }
 
     /// Stack size in bytes. Without it the kernel uses the stack size of
@@ -161,6 +162,7 @@ impl Builder {
         Self {
             stack_size: Some(bytes),
             processor: self.processor,
+            system: self.system,
         }
     }
 
@@ -170,6 +172,17 @@ impl Builder {
         Self {
             stack_size: self.stack_size,
             processor: Some(processor),
+            system: self.system,
+        }
+    }
+
+    /// Run the thread in the system process, as a system module's threads must
+    /// to outlive the title that was running when it was loaded.
+    pub const fn system_process(self) -> Self {
+        Self {
+            stack_size: self.stack_size,
+            processor: self.processor,
+            system: true,
         }
     }
 
@@ -182,9 +195,12 @@ impl Builder {
 
         let stack_size = self.stack_size.map_or(DEFAULT_STACK_SIZE, NonZeroU32::get);
         // Empty flags start the thread at once on a processor of the kernel's choice.
-        let flags = self.processor.map_or(ThreadCreationFlags::empty(), |processor| {
+        let mut flags = self.processor.map_or(ThreadCreationFlags::empty(), |processor| {
             ThreadCreationFlags::processors(1u8 << processor.index())
         });
+        if self.system {
+            flags |= ThreadCreationFlags::SYSTEM_PROCESS;
+        }
         let mut handle = 0u32;
         let mut id = 0u32;
 
