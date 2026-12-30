@@ -1,6 +1,6 @@
 //! Console information, DashLaunch state, debug output, directory listing,
 //! executable cache synchronization, the title and module loaders, kernel
-//! expansions, the system management controller, and allocators over the
+//! expansions, the system management controller, raw volumes, and allocators over the
 //! kernel pool, virtual memory and physical memory.
 
 #![no_std]
@@ -15,6 +15,7 @@ pub mod memory;
 pub mod module;
 pub mod physical_memory;
 pub mod pool;
+pub mod raw_volume;
 pub mod smc;
 pub mod title;
 pub mod virtual_memory;

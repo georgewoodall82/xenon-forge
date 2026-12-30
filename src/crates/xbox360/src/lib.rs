@@ -4,7 +4,7 @@
 //! Titles that use the standard library use `std` for threads, locks, time,
 //! allocation and output. This crate covers what `std` does not provide
 //! (kernel events and spin locks, module exports, console information,
-//! directory listing, the title loader, controllers, XAM user interface and
+//! directory listing, raw volumes, the title loader, controllers, XAM user interface and
 //! content), and serves `no_std` code such as system modules and small
 //! titles.
 //!
@@ -48,6 +48,8 @@ pub use xbox360_system::memory;
 pub use xbox360_system::physical_memory;
 #[cfg(any(target_os = "xbox360", xbox360_docs))]
 pub use xbox360_system::pool;
+#[cfg(any(target_os = "xbox360", xbox360_docs))]
+pub use xbox360_system::raw_volume;
 #[cfg(any(target_os = "xbox360", xbox360_docs))]
 pub use xbox360_system::smc;
 #[cfg(any(target_os = "xbox360", xbox360_docs))]
